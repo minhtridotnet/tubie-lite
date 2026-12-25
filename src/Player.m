@@ -1,7 +1,21 @@
 #import "Player.h"
 #import "Diagnostics.h"
-#import <AudioToolbox/AudioSession.h>
 #include <math.h>
+
+#if __has_include(<AudioToolbox/AudioSession.h>)
+#import <AudioToolbox/AudioSession.h>
+#else
+// Some iOS 5.1 SDK archives omit the header. AudioToolbox still exports these C APIs.
+#import <CoreFoundation/CoreFoundation.h>
+extern OSStatus AudioSessionInitialize(CFRunLoopRef, CFStringRef, void (*)(void *, UInt32), void *);
+extern OSStatus AudioSessionSetProperty(UInt32, UInt32, const void *);
+extern OSStatus AudioSessionSetActive(Boolean);
+enum {
+    kAudioSessionAlreadyInitialized = 'init',
+    kAudioSessionProperty_AudioCategory = 'acat',
+    kAudioSessionCategory_MediaPlayback = 'medi'
+};
+#endif
 
 @interface TLPlayer ()
 - (void)update;
