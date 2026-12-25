@@ -1,0 +1,7 @@
+.theos/
+packages/
+vendor/mbedtls/
+Resources/cacert.pem
+Resources/licenses/
+__pycache__/
+.check/

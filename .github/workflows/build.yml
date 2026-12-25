@@ -1,0 +1,70 @@
+name: Tubie Lite
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test JSON and media selection
+        run: |
+          clang -fno-objc-arc -fno-blocks -Isrc tests/media.m src/Media.m src/JSON.m -framework Foundation -o /tmp/fixtures
+          /tmp/fixtures
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      THEOS: /home/runner/theos
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check.py
+      - name: Set up Theos and LLVM 11
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libtinfo5 libxml2 libssl-dev libplist-utils libplist-dev libuuid1 zlib1g-dev
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fsSL --retry 3 https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz |
+            tar -xJ -C "$THEOS/toolchain"
+          if [[ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]]; then
+            compiler=$(find "$THEOS/toolchain" -type f -path '*/bin/clang' -print -quit)
+            test -n "$compiler"
+            mkdir -p "$THEOS/toolchain/linux"
+            ln -s "$(dirname "$(dirname "$compiler")")" "$THEOS/toolchain/linux/iphone"
+          fi
+          echo "$THEOS/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+      - name: Install private SDK
+        env:
+          SDK_URL: ${{ secrets.IOS51_SDK_URL }}
+          SDK_SHA: ${{ secrets.IOS51_SDK_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$SDK_URL"
+          [[ "$SDK_SHA" =~ ^[0-9A-Fa-f]{64}$ ]]
+          curl --proto '=https' -fsSL --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/sdk.tar"
+          printf '%s  %s\n' "$SDK_SHA" "$RUNNER_TEMP/sdk.tar" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/sdk.tar" -C "$THEOS/sdks"
+          test -f "$THEOS/sdks/iPhoneOS5.1.sdk/usr/include/stdio.h"
+      - name: Build and sign both slices
+        run: |
+          set -euo pipefail
+          bash tools/dependencies.sh
+          clang --version
+          command -v ldid
+          make -j2 artifacts
+          binary=.theos/_/Applications/TubieLite.app/TubieLite
+          for arch in armv6 armv7; do
+            nm -arch "$arch" -u "$binary" > "$RUNNER_TEMP/imports"
+            if grep -E 'NSConcrete.*Block|_dispatch_|_objc_(retain|release|storeStrong|storeWeak)|NSJSONSerialization|UICollectionView|_clock_gettime|_SecRandomCopyBytes' "$RUNNER_TEMP/imports"; then exit 1; fi
+          done
+          python3 tools/verify.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TubieLite-0.1.0
+          path: packages/*
+          if-no-files-found: error
