@@ -1,45 +1,65 @@
-"""Generate the bundle metadata and flat, opaque launch artwork."""
+"""Generate the bundle metadata, rounded app icons and Tubie Lite launch artwork."""
 import pathlib
 import plistlib
-import struct
 import subprocess
 import sys
-import zlib
+import xml.etree.ElementTree as ET
 
 folder = pathlib.Path("Resources")
 folder.mkdir(exist_ok=True)
+artwork = pathlib.Path(__file__).parent
+SVG = "http://www.w3.org/2000/svg"
+ET.register_namespace("", SVG)
+icon = ET.tostring(ET.parse(artwork / "icon.svg").getroot(), encoding="unicode")
 
 
-def chunk(name, data):
-    return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+def render(name, svg):
+    subprocess.run(["rsvg-convert", "-o", folder / (name + ".png")],
+                   input=svg.encode("utf-8"), check=True)
+
+
+def tile(size, radius):
+    # Keep the original 160-unit artwork, including the LITE badge, under a rounded mask.
+    return f"""<g transform="scale({size / 1024})">
+        <clipPath id="corners">
+            <rect width="1024" height="1024" rx="{1024 * radius}"/>
+        </clipPath>
+        <g clip-path="url(#corners)">{icon}</g>
+    </g>"""
 
 
 def image(name, width, height):
-    rows = bytearray()
-    for y in range(height):
-        rows.append(0)
-        for x in range(width):
-            u, v = (x - width / 2) / width, (y - height / 2) / width
-            red = abs(u) < 0.09 and abs(v) < 0.063
-            triangle = -0.025 < u < 0.035 and abs(v) < (0.035 - u) * 0.64
-            rows.extend((255, 255, 255) if triangle or not red else (207, 30, 34))
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
-    (folder / (name + ".png")).write_bytes(data)
+    # Match the proportions, colors and typography in tubie-ios/tools/gen_assets.py.
+    short = min(width, height)
+    size = int(short * 0.18)
+    x, y = width // 2, int(height * 0.42)
+    font_size = int(short * 0.06)
+    baseline = y + size // 2 + int(size * 0.25) + round(font_size * 0.74)
+    render(name, f"""<svg xmlns="{SVG}" width="{width}" height="{height}">
+        <defs>
+            <linearGradient id="background" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#eceef3"/>
+                <stop offset="1" stop-color="#d6d9e2"/>
+            </linearGradient>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#background)"/>
+        <g transform="translate({x - size // 2} {y - size // 2})">{tile(size, 0.22)}</g>
+        <text x="{x}" y="{baseline}" text-anchor="middle" font-family="DejaVu Sans,Arial,sans-serif"
+              font-weight="bold" font-size="{font_size}" fill="#464a56">Tubie Lite</text>
+    </svg>""")
 
 
 icons = {"Icon": 57, "Icon@2x": 114, "Icon-60@2x": 120, "Icon-60@3x": 180,
          "Icon-72": 72, "Icon-72@2x": 144, "Icon-76": 76, "Icon-76@2x": 152}
 
 def render_icons():
-    artwork = pathlib.Path(__file__).parent
+    for name, size in icons.items():
+        render(name, f'<svg xmlns="{SVG}" width="{size}" height="{size}">{tile(size, 0.1757)}</svg>')
     subprocess.run(["rsvg-convert", "-o", folder / "Placeholder.png", artwork / "placeholder.svg"], check=True)
-    jobs = [(artwork / "icon.svg", name, size) for name, size in icons.items()]
     for tab in sorted((artwork / "tabs").glob("*.svg")):
-        jobs.extend([(tab, "Tab" + tab.stem, 30), (tab, "Tab" + tab.stem + "@2x", 60)])
-    for svg, name, size in jobs:
-        subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size),
-                        "-o", folder / (name + ".png"), svg], check=True)
+        for suffix, size in (("", "30"), ("@2x", "60")):
+            name = "Tab" + tab.stem + suffix + ".png"
+            subprocess.run(["rsvg-convert", "-w", size, "-h", size, "-o", folder / name, tab], check=True)
 
 
 render_icons()

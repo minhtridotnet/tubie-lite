@@ -17,7 +17,6 @@ jobs:
             -framework Foundation -o /tmp/fixtures
           /tmp/fixtures
   build:
-    needs: fixtures
     runs-on: ubuntu-22.04
     env:
       THEOS: /home/runner/theos
