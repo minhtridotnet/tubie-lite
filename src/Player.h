@@ -15,7 +15,7 @@
     id<TLPlayerDelegate> delegate;
     UIView *controls, *home;
     UIButton *tap;
-    UIButton *playButton, *expand;
+    UIButton *playButton, *expand, *back, *forward;
     UISlider *slider;
     UILabel *timeLabel, *stats;
     NSTimer *timer;

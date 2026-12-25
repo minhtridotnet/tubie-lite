@@ -6,6 +6,7 @@
     NSString *prefix, *route;
     TLStream *stream;
     NSMutableDictionary *segments;
+    NSLock *pairLock;
     NSUInteger requests;
     unsigned long long bytes;
 }

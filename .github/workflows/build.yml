@@ -6,6 +6,18 @@ on:
 permissions:
   contents: read
 jobs:
+  transport:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect synthetic H.264 and AAC transport streams
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          cc -std=c99 -Wall -Wextra -Werror -fPIC -shared -fsanitize=undefined -fno-sanitize-recover=all \
+            src/Transport.c -o "$RUNNER_TEMP/transport.so"
+          python3 tests/transport.py "$RUNNER_TEMP/transport.so"
   fixtures:
     runs-on: macos-latest
     steps:

@@ -15,14 +15,14 @@ static NSMutableArray *idleConnections;
 static void loadRoots(void) {
     mbedtls_x509_crt_init(&roots);
     if (psa_crypto_init() != 0) {
-        TLLog(@"TLS initialization failed");
+        TLImportantLog(@"TLS initialization failed");
         return;
     }
     NSString *path = [[NSBundle mainBundle] pathForResource:@"cacert" ofType:@"pem"];
     NSMutableData *pem = [NSMutableData dataWithContentsOfFile:path];
     [pem appendBytes:"" length:1];
     ready = mbedtls_x509_crt_parse(&roots, [pem bytes], [pem length]) >= 0 && roots.raw.len != 0;
-    TLLog(@"TLS trust store ready=%d", ready);
+    if (!ready) TLImportantLog(@"TLS trust store unavailable");
 }
 
 @implementation TLHTTP
@@ -66,7 +66,7 @@ static void loadRoots(void) {
     if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host)) return NO;
     int error = mbedtls_net_connect(&socket, host, "443", MBEDTLS_NET_PROTO_TCP);
     if (error) {
-        TLLog(@"TCP failed code=%d elapsed=%ldms", error, TLMillisSince(start));
+        TLImportantLog(@"TCP failed code=%d elapsed=%ldms", error, TLMillisSince(start));
         return NO;
     }
     long tcp = TLMillisSince(start);
@@ -76,6 +76,7 @@ static void loadRoots(void) {
     setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     mbedtls_ssl_set_bio(&ssl, &socket, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
     error = mbedtls_ssl_handshake(&ssl);
+    if (error) TLImportantLog(@"TLS handshake failed code=%d verify=%u", error, (unsigned)mbedtls_ssl_get_verify_result(&ssl));
     TLLog(@"connect tcp=%ldms tls=%ldms code=%d verify=%u", tcp, TLMillisSince(start)-tcp,
           error, (unsigned)mbedtls_ssl_get_verify_result(&ssl));
     return error == 0;
@@ -86,7 +87,7 @@ static void loadRoots(void) {
     while (offset < [data length]) {
         int n = mbedtls_ssl_write(&ssl, (const unsigned char *)[data bytes] + offset, [data length] - offset);
         if (n <= 0) {
-            TLLog(@"TLS write failed code=%d", n);
+            TLImportantLog(@"TLS write failed code=%d", n);
             return NO;
         }
         offset += n;
@@ -99,7 +100,7 @@ static void loadRoots(void) {
     cursor = 0;
     available = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
     if (available == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) available = 0;
-    if (available < 0) TLLog(@"TLS read failed code=%d", available);
+    if (available < 0) TLImportantLog(@"TLS read failed code=%d", available);
     return available;
 }
 
@@ -168,7 +169,7 @@ static void loadRoots(void) {
         http->url = [[target absoluteURL] retain];
         NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
         if (![http connect] || ![http request:method fields:fields body:body]) {
-            TLLog(@"HTTP %@ failed elapsed=%ldms", method, TLMillisSince(start));
+            TLImportantLog(@"HTTP %@ failed elapsed=%ldms", method, TLMillisSince(start));
             [http release];
             return nil;
         }
@@ -225,7 +226,7 @@ static void loadRoots(void) {
             http->url = [target retain];
             http->keepAlive = YES;
             if (![http connect]) {
-                TLLog(@"HTTP %@ connect failed", method);
+                TLImportantLog(@"HTTP %@ connect failed", method);
                 [http release];
                 return nil;
             }
@@ -294,7 +295,7 @@ static void loadRoots(void) {
 - (NSData *)dataWithLimit:(NSUInteger)limit {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     if (status != 200 || remaining > (long long)limit) {
-        TLLog(@"HTTP body skipped status=%d size=%lld", status, remaining);
+        TLImportantLog(@"HTTP body skipped status=%d size=%lld", status, remaining);
         return nil;
     }
     NSMutableData *body = [NSMutableData data];
@@ -302,7 +303,7 @@ static void loadRoots(void) {
     int n;
     while ((n = [self read:bytes length:sizeof(bytes)]) > 0) {
         if ([body length] + n > limit) {
-            TLLog(@"HTTP body exceeds limit=%lu", (unsigned long)limit);
+            TLImportantLog(@"HTTP body exceeds limit=%lu", (unsigned long)limit);
             return nil;
         }
         [body appendBytes:bytes length:n];

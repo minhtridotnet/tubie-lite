@@ -1,12 +1,14 @@
 #import "Proxy.h"
 #import "HTTP.h"
 #import "Diagnostics.h"
+#import "Paired.h"
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 static BOOL sendAll(int fd, const void *bytes, int size) {
@@ -28,7 +30,7 @@ static BOOL sendText(int fd, NSString *text) {
 @implementation TLProxy
 - (void)fail:(int)fd code:(int)code {
     @synchronized(self) { failed = YES; }
-    TLLog(@"proxy response=%d", code);
+    TLImportantLog(@"proxy response=%d", code);
     sendText(fd, [NSString stringWithFormat:@"HTTP/1.1 %d Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", code]);
 }
 
@@ -43,7 +45,7 @@ static BOOL sendText(int fd, NSString *text) {
 - (NSURL *)start:(TLStream *)source {
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
-        TLLog(@"proxy socket failed errno=%d", errno);
+        TLImportantLog(@"proxy socket failed errno=%d", errno);
         return nil;
     }
     struct sockaddr_in address;
@@ -54,16 +56,17 @@ static BOOL sendText(int fd, NSString *text) {
     socklen_t length = sizeof(address);
     if (bind(listener, (struct sockaddr *)&address, length) || listen(listener, 4) ||
         getsockname(listener, (struct sockaddr *)&address, &length)) {
-        TLLog(@"proxy listener failed errno=%d", errno);
+        TLImportantLog(@"proxy listener failed errno=%d", errno);
         close(listener);
         return nil;
     }
     stream = [source retain];
+    if (stream.legacy && stream.audio) pairLock = [[NSLock alloc] init];
     segments = [[NSMutableDictionary alloc] init];
     route = [[NSString alloc] initWithFormat:@"/%08x%08x/", arc4random(), arc4random()];
     prefix = [[NSString alloc] initWithFormat:@"http://127.0.0.1:%u%@", ntohs(address.sin_port), route];
     [NSThread detachNewThreadSelector:@selector(acceptRequests) toTarget:self withObject:nil];
-    NSString *file = stream.variant ? (stream.audio ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
+    NSString *file = stream.variant ? (stream.audio && !pairLock ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
     TLLog(@"proxy listening port=%u type=%@", ntohs(address.sin_port), file);
     return [NSURL URLWithString:[prefix stringByAppendingString:file]];
 }
@@ -78,6 +81,7 @@ static BOOL sendText(int fd, NSString *text) {
 - (void)dealloc {
     [stream release];
     [segments release];
+    [pairLock release];
     [prefix release];
     [route release];
     [super dealloc];
@@ -128,6 +132,121 @@ static BOOL sendText(int fd, NSString *text) {
     [pool drain];
 }
 
+typedef struct {
+    TLProxy *proxy;
+    int fd;
+    BOOL started;
+    FILE *temporary;
+    long long length;
+} PairOutput;
+
+static FILE *rangeFile(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"tubie-XXXXXX"];
+    char *name = strdup([path fileSystemRepresentation]);
+    if (!name) return NULL;
+    int fd = mkstemp(name);
+    if (fd >= 0 && unlink(name)) {
+        close(fd);
+        fd = -1;
+    }
+    free(name);
+    if (fd < 0) return NULL;
+    FILE *file = fdopen(fd, "w+b");
+    if (!file) close(fd);
+    return file;
+}
+
+- (BOOL)sendPair:(PairOutput *)output data:(const void *)data count:(int)count {
+    @synchronized(self) { if (stopped) return NO; }
+    if (output->temporary) {
+        // A range response needs the final length. Bound temporary storage to one segment.
+        if (output->length + count > 8*1024*1024 || fwrite(data, 1, count, output->temporary) != (size_t)count) return NO;
+        output->length += count;
+        return YES;
+    }
+    if (!output->started) {
+        output->started = YES;
+        if (!sendText(output->fd, @"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: video/MP2T\r\n\r\n")) return 0;
+    }
+    if (!sendAll(output->fd, data, count)) return 0;
+    @synchronized(self) { bytes += count; }
+    return 1;
+}
+
+static int sendPair(void *context, const void *data, int count) {
+    PairOutput *output = context;
+    return [output->proxy sendPair:output data:data count:count];
+}
+
+- (void)sendPairRange:(PairOutput *)output range:(NSString *)range head:(BOOL)head {
+    long long start, length;
+    if (!TLRange(range, output->length, &start, &length)) {
+        sendText(output->fd, [NSString stringWithFormat:@"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", output->length]);
+        return;
+    }
+    if (fseek(output->temporary, (long)start, SEEK_SET)) return [self fail:output->fd code:502];
+    NSString *headers = [NSString stringWithFormat:@"HTTP/1.1 206 Partial Content\r\nContent-Type: video/MP2T\r\nAccept-Ranges: bytes\r\nContent-Range: bytes %lld-%lld/%lld\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
+                         start, start+length-1, output->length, length];
+    if (!sendText(output->fd, headers) || head) return;
+    char buffer[4096];
+    while (length > 0) {
+        @synchronized(self) { if (stopped) return; }
+        size_t count = fread(buffer, 1, (size_t)MIN(length, 4096LL), output->temporary);
+        if (!count || !sendAll(output->fd, buffer, (int)count)) return;
+        length -= count;
+        @synchronized(self) { bytes += count; }
+    }
+}
+
+- (void)servePair:(NSArray *)pair fd:(int)fd head:(BOOL)head range:(NSString *)range {
+    if (head && !range) {
+        sendText(fd, @"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: video/MP2T\r\n\r\n");
+        return;
+    }
+    [pairLock lock];
+    @synchronized(self) {
+        if (stopped) {
+            [pairLock unlock];
+            return;
+        }
+    }
+    PairOutput output = {self, fd, NO, NULL, 0};
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    if (range) output.temporary = rangeFile();
+    int result = range && !output.temporary ? TLWriteFailed : TLTransferPair(pair, stream.agent, sendPair, &output);
+    [pool drain];
+    if (result > 0 && range) [self sendPairRange:&output range:range head:head];
+    if (output.temporary) fclose(output.temporary);
+    [pairLock unlock];
+    if (result < 0 && (result != TLWriteFailed || range)) {
+        TLImportantLog(@"HLS segment failed: %s", TLPairResult(result));
+        if (!output.started) [self fail:fd code:502];
+        else @synchronized(self) { failed = YES; }
+    } else TLLog(@"HLS segment result=%s", TLPairResult(result));
+}
+
+- (NSString *)pairedPlaylist {
+    NSMutableDictionary *fresh = [NSMutableDictionary dictionary];
+    NSString *text = nil;
+    @synchronized(self) {
+        if (stream.initialPlaylist) {
+            text = [[stream.initialPlaylist retain] autorelease];
+            [fresh addEntriesFromDictionary:stream.initialSegments];
+            if (![text hasSuffix:@"#EXT-X-ENDLIST\n"]) {
+                stream.initialPlaylist = nil;
+                stream.initialSegments = nil;
+            }
+        }
+    }
+    if (!text) text = TLFetchPair(stream, fresh);
+    if (!text) return nil;
+    @synchronized(self) {
+        if ([fresh count] <= 8 && [segments count] > 16) [segments removeAllObjects];
+        [segments addEntriesFromDictionary:fresh];
+    }
+    return text;
+}
+
 - (void)respond:(int)fd {
     char buffer[4097];
     int size = 0;
@@ -165,7 +284,11 @@ static BOOL sendText(int fd, NSString *text) {
     NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
     if ([key hasSuffix:@".m3u8"] && stream.variant) {
         NSString *text = nil;
-        if ([key isEqualToString:@"master.m3u8"] && stream.audio) {
+        if (pairLock) {
+            if (![key isEqualToString:@"video.m3u8"]) return [self fail:fd code:404];
+            text = [self pairedPlaylist];
+            if (!text) return [self fail:fd code:502];
+        } else if ([key isEqualToString:@"master.m3u8"] && stream.audio) {
             text = [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@audio.m3u8\"\n%@\n%@video.m3u8\n", prefix, stream.variant, prefix];
         } else {
             BOOL audio = [key isEqualToString:@"audio.m3u8"];
@@ -194,6 +317,12 @@ static BOOL sendText(int fd, NSString *text) {
         NSData *response = TLPlaylistResponse(body, range, head);
         sendAll(fd, [response bytes], (int)[response length]);
         return;
+    }
+    if (pairLock) {
+        NSArray *pair;
+        @synchronized(self) { pair = [[[segments objectForKey:key] retain] autorelease]; }
+        if (!pair) return [self fail:fd code:404];
+        return [self servePair:pair fd:fd head:head range:range];
     }
     NSURL *url = nil;
     if (!stream.variant && [key isEqualToString:@"video.mp4"]) url = stream.url;
@@ -243,7 +372,7 @@ static BOOL sendText(int fd, NSString *text) {
         n = [http read:buffer length:size];
         if (n < 0) {
             @synchronized(self) { failed = YES; }
-            TLLog(@"proxy upstream read failed code=%d", n);
+            TLImportantLog(@"proxy upstream read failed code=%d", n);
             break;
         }
         if (!n || !sendAll(fd, buffer, n)) break;

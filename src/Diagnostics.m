@@ -99,12 +99,40 @@ void TLWriteLogEntry(NSString *path, NSString *message) {
     }
 }
 
-void TLLog(NSString *format, ...) {
+BOOL TLClearLogs(NSString *path) {
+    @synchronized([NSFileManager class]) {
+        BOOL success = YES;
+        for (NSString *name in [NSArray arrayWithObjects:path, [path stringByAppendingString:@".1"], nil])
+            if (unlink([name fileSystemRepresentation]) && errno != ENOENT) success = NO;
+        return success;
+    }
+}
+
+BOOL TLLogEnabled(BOOL important) {
+    NSInteger level = [[NSUserDefaults standardUserDefaults] integerForKey:@"LogLevel"];
+    return level == TLLogFull || (important && level != TLLogOff);
+}
+
+static void writeMessage(BOOL important, NSString *format, va_list args) {
+    if (!TLLogEnabled(important)) return;
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSString *message = [[[NSString alloc] initWithFormat:format arguments:args] autorelease];
+    @synchronized([NSFileManager class]) {
+        if (TLLogEnabled(important)) TLWriteLogEntry(TLLogPath(), message);
+    }
+    [pool drain];
+}
+
+void TLLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
-    NSString *message = [[[NSString alloc] initWithFormat:format arguments:args] autorelease];
+    writeMessage(NO, format, args);
     va_end(args);
-    TLWriteLogEntry(TLLogPath(), message);
-    [pool drain];
+}
+
+void TLImportantLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    writeMessage(YES, format, args);
+    va_end(args);
 }

@@ -1,6 +1,7 @@
 #import "YouTube.h"
 #import "HTTP.h"
 #import "Diagnostics.h"
+#import "Paired.h"
 #import <UIKit/UIKit.h>
 #include <string.h>
 
@@ -150,12 +151,13 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
         [prefix appendBytes:buffer length:n];
         tracks = TLTransportTracks([prefix bytes], [prefix length]);
     }
-    TLLog(@"HLS probe bytes=%lu H264=%d AAC=%d", (unsigned long)[prefix length],
+    TLImportantLog(@"HLS probe bytes=%lu H264=%d AAC=%d", (unsigned long)[prefix length],
           (tracks & TLTrackH264) != 0, (tracks & TLTrackAAC) != 0);
     return tracks == (TLTrackH264 | TLTrackAAC);
 }
 
 @interface TLJob ()
++ (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target;
 - (id)load;
 - (TLStream *)resolve;
 @end
@@ -164,7 +166,16 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
 @synthesize action, input;
 
 + (TLJob *)start:(TLAction)kind input:(NSString *)value delegate:(id<TLJobDelegate>)target {
+    return [self start:kind input:value candidates:nil delegate:target];
+}
+
++ (TLJob *)retry:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target {
+    return [self start:TLRetryHLS input:value candidates:variants delegate:target];
+}
+
++ (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target {
     TLJob *job = [[[self alloc] init] autorelease];
+    job->candidates = [variants retain];
     job->action = kind;
     job->input = [value copy];
     job->delegate = [target retain];
@@ -179,6 +190,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
     [input release];
     [delegate release];
     [result release];
+    [candidates release];
     [super dealloc];
 }
 
@@ -227,7 +239,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
 - (id)load {
     if (action == TLThumbnail) {
         NSData *image = [TLHTTP fetch:TLThumbnailURL(input) headers:nil body:nil limit:64*1024];
-        if (!image) TLLog(@"thumbnail failed video=%@", input);
+        if (!image) TLImportantLog(@"thumbnail failed video=%@", input);
         return image;
     }
     if (action == TLSuggest) {
@@ -301,8 +313,30 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
     return [self resolve];
 }
 
+- (TLStream *)selectVariant:(NSArray *)variants {
+    NSUInteger index = 0;
+    for (TLStream *variant in variants) {
+        index++;
+        if ([self cancelled]) return nil;
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        BOOL paired = variant.legacy && variant.audio;
+        BOOL valid = paired ? TLProbePair(variant) :
+            validPlaylist(variant.url, variant.agent, legacy, variant.needsTrackProbe || legacy) &&
+            (!variant.audio || validPlaylist(variant.audio, variant.agent, NO, NO));
+        if (valid) {
+            variant.alternatives = [variants subarrayWithRange:NSMakeRange(index, [variants count]-index)];
+            TLImportantLog(@"HLS selected client=%@ format=%@ audio=%@", variant.client, variant.format,
+                           paired ? @"local pair" : variant.audio ? @"separate" : @"combined");
+        } else TLImportantLog(@"HLS rejected client=%@ format=%@", variant.client, variant.format);
+        [pool drain];
+        if (valid) return variant;
+    }
+    return nil;
+}
+
 - (TLStream *)resolve {
-    TLLog(@"resolve video=%@ forceHLS=%d legacy=%d", input, forceHLS, legacy);
+    if (candidates) return [self selectVariant:candidates];
+    TLImportantLog(@"resolve video=%@ forceHLS=%d legacy=%d", input, forceHLS, legacy);
     NSMutableArray *fallbacks = [NSMutableArray array];
     NSString *params = [NSString stringWithFormat:@"\"videoId\":%@,\"contentCheckOk\":true,\"racyCheckOk\":true", quote(input)];
     NSArray *clients = [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", nil];
@@ -316,7 +350,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
         NSURL *mp4 = forceHLS ? nil : TLProgressive(json);
-        TLLog(@"player client=%@ status=%@ progressive=%d hls=%d", client, status ?: @"missing", mp4 != nil, [hls length] > 0);
+        TLImportantLog(@"player client=%@ status=%@ progressive=%d hls=%d", client, status ?: @"missing", mp4 != nil, [hls length] > 0);
         TLStream *stream = [[TLStream alloc] init];
         stream.agent = agent;
         stream.client = client;
@@ -335,26 +369,23 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
         [stream release];
         [page drain];
     }
+    NSMutableArray *combined = [NSMutableArray array], *paired = [NSMutableArray array];
     for (TLStream *source in fallbacks) {
         if ([self cancelled]) return nil;
+        NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
         NSURL *base = nil;
         NSString *master = playlist(source.url, source.agent, &base);
         NSArray *variants = TLVariants(master, base, legacy);
-        TLLog(@"HLS client=%@ legacy=%d compatible variants=%lu", source.client, legacy, (unsigned long)[variants count]);
+        TLImportantLog(@"HLS client=%@ legacy=%d compatible variants=%lu", source.client, legacy, (unsigned long)[variants count]);
         for (TLStream *variant in variants) {
-            if ([self cancelled]) return nil;
-            if (!validPlaylist(variant.url, source.agent, legacy, variant.needsTrackProbe) ||
-                (variant.audio && !validPlaylist(variant.audio, source.agent, NO, NO))) {
-                TLLog(@"HLS rejected format=%@", variant.format);
-                continue;
-            }
             variant.agent = source.agent;
             variant.client = source.client;
             variant.expires = source.expires;
-            TLLog(@"HLS selected audio=%@ probe=%d", variant.audio ? @"separate" : @"combined", variant.needsTrackProbe);
-            return variant;
+            [(legacy && variant.audio ? paired : combined) addObject:variant];
         }
+        [page drain];
     }
-    return nil;
+    [combined addObjectsFromArray:paired];
+    return [self selectVariant:combined];
 }
 @end

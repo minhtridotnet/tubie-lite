@@ -5,7 +5,7 @@ DEBUG = 0
 include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = TubieLite
-TubieLite_FILES = $(wildcard src/*.m) vendor/platform.c $(wildcard vendor/mbedtls/library/*.c)
+TubieLite_FILES = $(wildcard src/*.m) src/Transport.c vendor/platform.c $(wildcard vendor/mbedtls/library/*.c)
 TubieLite_FRAMEWORKS = UIKit Foundation MediaPlayer CoreGraphics AudioToolbox
 TubieLite_CFLAGS = -Os -miphoneos-version-min=3.1.3 -Ivendor/mbedtls/include -Ivendor/mbedtls/library
 TubieLite_CFLAGS += -fvisibility=hidden -Wno-error -Wno-deprecated-declarations

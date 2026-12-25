@@ -16,10 +16,12 @@ typedef enum {
     BOOL forceHLS, cancelled, legacy;
     NSTimeInterval queued;
     id result;
+    NSArray *candidates;
 }
 @property(nonatomic,readonly) TLAction action;
 @property(nonatomic,readonly) NSString *input;
 + (TLJob *)start:(TLAction)action input:(NSString *)input delegate:(id<TLJobDelegate>)delegate;
++ (TLJob *)retry:(NSString *)input candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)delegate;
 - (void)cancel;
 @end
 

@@ -45,8 +45,17 @@ static void checkLog(void) {
         assert(before < offset);
     }
     assert([older hasSuffix:@"entry 0\n"]);
-    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
-    [[NSFileManager defaultManager] removeItemAtPath:backup error:NULL];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey:@"LogLevel"];
+    assert(TLLogEnabled(YES) && !TLLogEnabled(NO));
+    [defaults setInteger:TLLogFull forKey:@"LogLevel"];
+    assert(TLLogEnabled(YES) && TLLogEnabled(NO));
+    [defaults setInteger:TLLogOff forKey:@"LogLevel"];
+    assert(!TLLogEnabled(YES) && !TLLogEnabled(NO));
+    assert(TLClearLogs(path) && TLClearLogs(path));
+    assert(![[NSFileManager defaultManager] fileExistsAtPath:path]);
+    assert(![[NSFileManager defaultManager] fileExistsAtPath:backup]);
+    [defaults removeObjectForKey:@"LogLevel"];
 }
 
 int main(void) {
@@ -118,14 +127,19 @@ int main(void) {
     assert([variants count] == 1);
     TLStream *stream = [variants objectAtIndex:0];
     assert([[stream.audio path] isEqualToString:@"/a/fr.m3u8"]);
-    assert(![TLVariants(master, base, YES) count]);
+    TLStream *pair = [[TLVariants(master, base, YES) lastObject] retain];
+    assert(pair.legacy && [[pair.audio path] isEqualToString:@"/a/fr.m3u8"]);
+    [pair release];
     NSString *combined = [master stringByAppendingString:
         @"#EXT-X-STREAM-INF:RESOLUTION=320x180,CODECS=\"avc1.42001e,mp4a.40.2\"\n180.m3u8\n"
         "#EXT-X-STREAM-INF:RESOLUTION=256x144,CODECS=\"avc1.42001e\"\n144.m3u8\n"];
     variants = TLVariants(combined, base, YES);
-    assert([variants count] == 2);
+    assert([variants count] == 3);
     TLStream *one = [variants objectAtIndex:0], *two = [variants objectAtIndex:1];
     assert(one.legacy && !one.audio && !one.needsTrackProbe && two.needsTrackProbe);
+    assert([[variants lastObject] audio]);
+    assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
+    assert(TLSeekTime(20, 60, -15) == 5 && TLSeekTime(0, 0, 10) < 0);
     unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,
                                 0x1b,0xe1,1,0xf0,0,0x0f,0xe1,2,0xf0,0};
     assert(TLTransportTracks(packet, sizeof(packet)) == (TLTrackH264 | TLTrackAAC));
@@ -157,6 +171,18 @@ int main(void) {
     assert(TLRewrite(live, base, @"x", map, NO) && [map count] == 20);
     assert(!TLRewrite(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base, @"x", map, NO));
     assert(!TLRewrite(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base, @"x", map, YES));
+    NSString *v = @"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nv0.ts\n#EXTINF:4,\nv1.ts\n";
+    NSString *a = @"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4.02,\na0.aac\n#EXTINF:4,\na1.aac\n";
+    [map removeAllObjects];
+    output = TLPairPlaylist(v, base, a, base, @"", map);
+    assert([output hasSuffix:@"#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4,\n11.ts\n"] && [map count] == 1);
+    NSArray *urls = [map objectForKey:@"11.ts"];
+    assert([[[urls objectAtIndex:0] path] hasSuffix:@"v1.ts"] && [[[urls objectAtIndex:1] path] hasSuffix:@"a0.aac"]);
+    assert(!TLPairPlaylist(v, base, @"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2,\na.ts\n", base, @"", map));
+    assert(!TLPairPlaylist(v, base, @"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:4,\nx.ts\n", base, @"", map));
+    assert(!TLPairPlaylist(v, base, @"#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:4,\nx.m4s\n", base, @"", map));
+    [map removeAllObjects];
+    assert(TLPairPlaylist(live, base, live, base, @"", map) && [map count] == 12);
     assert(TLValidRange(@"bytes=0-") && TLValidRange(@"bytes=-100") && TLValidRange(@"bytes=10-20"));
     assert(!TLValidRange(@"bytes=0-10,20-30") && !TLValidRange(@"bytes=-"));
     long long start, length;

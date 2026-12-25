@@ -22,6 +22,7 @@ enum {
 - (void)showControls;
 - (NSString *)statistics;
 - (void)markReady;
+- (void)toggleFullscreen;
 @end
 
 static NSString *clockText(double seconds) {
@@ -35,13 +36,13 @@ static BOOL activateAudio(void) {
     if (!initialized) {
         OSStatus result = AudioSessionInitialize(NULL, NULL, NULL, NULL);
         initialized = result == 0 || result == kAudioSessionAlreadyInitialized;
-        TLLog(@"audio initialize=%ld", (long)result);
+        TLImportantLog(@"audio initialize=%ld", (long)result);
         if (!initialized) return NO;
     }
     UInt32 category = kAudioSessionCategory_MediaPlayback;
     OSStatus configured = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
     OSStatus activated = AudioSessionSetActive(TRUE);
-    TLLog(@"audio playback category=%ld active=%ld", (long)configured, (long)activated);
+    TLImportantLog(@"audio playback category=%ld active=%ld", (long)configured, (long)activated);
     return activated == 0;
 }
 
@@ -59,9 +60,12 @@ static BOOL activateAudio(void) {
     CGFloat width = self.bounds.size.width, height = self.bounds.size.height;
     controls.frame = CGRectMake(0, height-44, width, 44);
     playButton.frame = CGRectMake(0, 0, 44, 44);
-    slider.frame = CGRectMake(48, 0, MAX(0, width-204), 44);
-    timeLabel.frame = CGRectMake(width-152, 0, 108, 44);
-    expand.frame = CGRectMake(width-44, 0, 44, 44);
+    back.frame = CGRectMake(44, 0, 44, 44);
+    forward.frame = CGRectMake(88, 0, 44, 44);
+    CGFloat labelWidth = width < 380 ? 80 : 108;
+    slider.frame = CGRectMake(136, 0, MAX(0, width-180-labelWidth), 44);
+    timeLabel.frame = CGRectMake(width-40-labelWidth, 0, labelWidth, 44);
+    expand.frame = CGRectMake(width-40, 0, 40, 44);
     stats.frame = CGRectMake(8, 8, width-16, 88);
 }
 
@@ -89,7 +93,7 @@ static BOOL activateAudio(void) {
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(finished:) name:MPMoviePlayerPlaybackDidFinishNotification object:movie];
     inlinePlayer = [movie respondsToSelector:@selector(view)];
-    TLLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
+    TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
     if (inlinePlayer) {
         movie.controlStyle = MPMovieControlStyleNone;
         movie.view.frame = self.bounds;
@@ -104,6 +108,13 @@ static BOOL activateAudio(void) {
         controls.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
         [self addSubview:controls];
         playButton = [self button:@"II" action:@selector(togglePlay)];
+        NSInteger seconds = [[NSUserDefaults standardUserDefaults] integerForKey:@"SkipInterval"];
+        back = [self button:[NSString stringWithFormat:@"-%ld", (long)seconds] action:@selector(skip:)];
+        forward = [self button:[NSString stringWithFormat:@"+%ld", (long)seconds] action:@selector(skip:)];
+        back.titleLabel.font = forward.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        back.tag = -seconds;
+        forward.tag = seconds;
+        back.enabled = forward.enabled = NO;
         expand = [self button:@"+" action:@selector(toggleFullscreen)];
         slider = [[[UISlider alloc] initWithFrame:CGRectZero] autorelease];
         [controls addSubview:slider];
@@ -123,6 +134,7 @@ static BOOL activateAudio(void) {
         }
         [self setNeedsLayout];
         [self showControls];
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
     } else {
         [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
@@ -139,13 +151,13 @@ static NSError *playbackError(NSNotification *note) {
 - (void)markReady {
     if (ready || !movie) return;
     ready = YES;
-    TLLog(@"player ready elapsed=%ldms", TLMillisSince(started));
+    TLImportantLog(@"player ready elapsed=%ldms", TLMillisSince(started));
     [delegate playbackReady];
 }
 
 - (void)preloaded:(NSNotification *)note {
     NSError *error = playbackError(note);
-    TLLog(@"legacy preload domain=%@ code=%ld", [error domain] ?: @"none", (long)[error code]);
+    TLImportantLog(@"legacy preload domain=%@ code=%ld", [error domain] ?: @"none", (long)[error code]);
     if (error) [self finished:note];
     else [self markReady];
 }
@@ -161,10 +173,10 @@ static NSError *playbackError(NSNotification *note) {
     NSNumber *reason = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
     NSError *failure = playbackError(note);
     BOOL dismissed = reason && [reason intValue] == MPMovieFinishReasonUserExited;
-    BOOL startupFailed = !ready && ([proxy failed] || (!inlinePlayer && !reason && ![proxy sentMedia]));
+    BOOL startupFailed = [proxy failed] || (!ready && !inlinePlayer && !reason && ![proxy sentMedia]);
     BOOL error = !dismissed && (failure || [reason intValue] == MPMovieFinishReasonPlaybackError ||
                  [[note userInfo] objectForKey:@"error"] != nil || startupFailed);
-    TLLog(@"player finished reason=%d error=%d domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
+    TLImportantLog(@"player finished reason=%d error=%d domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
           reason ? [reason intValue] : -1, error, [failure domain] ?: @"none", (long)[failure code],
           ready, TLMillisSince(started), [proxy statistics]);
     [self stop];
@@ -189,7 +201,8 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)update {
     double duration = movie.duration, position = movie.currentPlaybackTime;
-    slider.enabled = isfinite(duration) && duration > 0;
+    slider.enabled = isfinite(duration) && duration > 0 && isfinite(position) && position >= 0;
+    back.enabled = forward.enabled = slider.enabled;
     if (!seeking) slider.value = slider.enabled && isfinite(position) ? position/duration : 0;
     timeLabel.text = [NSString stringWithFormat:@"%@ / %@", clockText(position), slider.enabled ? clockText(duration) : @"Live"];
     if (stats) stats.text = [self statistics];
@@ -198,6 +211,13 @@ static NSError *playbackError(NSNotification *note) {
 - (void)togglePlay {
     if (movie.playbackState == MPMoviePlaybackStatePlaying) [movie pause];
     else [movie play];
+}
+
+- (void)skip:(UIButton *)button {
+    double position = TLSeekTime(movie.currentPlaybackTime, movie.duration, button.tag);
+    if (position >= 0) movie.currentPlaybackTime = position;
+    [self update];
+    [self showControls];
 }
 
 - (void)beginSeek {
@@ -239,7 +259,7 @@ static NSError *playbackError(NSNotification *note) {
     controls.hidden = YES;
     stats.hidden = YES;
     movie.controlStyle = MPMovieControlStyleFullscreen;
-    TLLog(@"player native fullscreen entered");
+    TLImportantLog(@"player native fullscreen entered");
 }
 
 - (void)exitedFullscreen:(NSNotification *)note {
@@ -248,7 +268,7 @@ static NSError *playbackError(NSNotification *note) {
     tap.hidden = NO;
     stats.hidden = NO;
     [self showControls];
-    TLLog(@"player native fullscreen exited");
+    TLImportantLog(@"player native fullscreen exited");
 }
 
 - (void)toggleFullscreen {
@@ -304,7 +324,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)stop {
-    if (movie) TLLog(@"player stop ready=%d proxy=%@", ready, [proxy statistics]);
+    if (movie) TLImportantLog(@"player stop ready=%d proxy=%@", ready, [proxy statistics]);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [timer invalidate];
@@ -318,7 +338,7 @@ static NSError *playbackError(NSNotification *note) {
     movie = nil;
     if (audioActive) {
         OSStatus result = AudioSessionSetActive(FALSE);
-        TLLog(@"audio deactivate=%ld", (long)result);
+        TLImportantLog(@"audio deactivate=%ld", (long)result);
         audioActive = NO;
     }
     if (proxy) lastStats = [[self statistics] copy];
@@ -334,6 +354,7 @@ static NSError *playbackError(NSNotification *note) {
     tap = nil;
     stats = nil;
     playButton = nil;
+    back = forward = nil;
     expand = nil;
     slider = nil;
     timeLabel = nil;
