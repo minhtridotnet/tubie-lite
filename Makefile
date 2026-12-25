@@ -9,7 +9,8 @@ TubieLite_FILES = $(wildcard src/*.m) vendor/platform.c $(wildcard vendor/mbedtl
 TubieLite_FRAMEWORKS = UIKit Foundation MediaPlayer CoreGraphics
 TubieLite_CFLAGS = -Os -miphoneos-version-min=3.1.3 -Ivendor/mbedtls/include -Ivendor/mbedtls/library
 TubieLite_CFLAGS += -fvisibility=hidden -Wno-error -Wno-deprecated-declarations
-TubieLite_OBJCFLAGS = -fno-objc-arc -fno-blocks
+# UIKit 5.1 declares block types unconditionally. CI checks the app for block usage.
+TubieLite_OBJCFLAGS = -fno-objc-arc -fblocks
 armv6_CFLAGS += -mno-thumb -DMBEDTLS_NO_UDBL_DIVISION
 TubieLite_LDFLAGS = -Wl,-no_pie
 TubieLite_CODESIGN_FLAGS = -Hsha1 -S
