@@ -1,4 +1,4 @@
-#import "Media.h"
+#import "YouTube.h"
 #include <assert.h>
 
 static TLJSON *parse(NSString *text) {
@@ -7,7 +7,37 @@ static TLJSON *parse(NSString *text) {
 
 int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    TLJSON *json = parse(@" { \"a\": [1, {\"x\":\"\\uD83D\\uDE00\"}, 3], \"b\":false }");
+    TLJSON *json = parse(@"{}");
+    assert(json && ![json first:1]);
+    NSMutableString *feed = [NSMutableString stringWithString:@"{\"contents\":["];
+    for (int i = 0; i < 1024; i++) {
+        if (i) [feed appendString:@","];
+        [feed appendFormat:@"{\"videoRenderer\":{\"index\":%d}}", i];
+    }
+    [feed appendString:@"]}"];
+    json = parse(feed);
+    int row = [json first:[json field:@"contents" in:1]];
+    for (int i = 0; i < 1024; i++) {
+        int video = [json field:@"videoRenderer" in:row];
+        assert(video && [[json string:[json field:@"index" in:video]] intValue] == i);
+        row = [json next:row];
+    }
+    assert(!row);
+    json = parse(@"{\"contents\":["
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghijk\",\"title\":\"One minute\",\"lengthText\":{\"simpleText\":\"1:00\"}}},"
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij1\",\"title\":\"Too long\",\"lengthSeconds\":\"61\"}},"
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij2\",\"title\":\"Unknown duration\"}},"
+        "{\"reelItemRenderer\":{\"videoId\":\"abcdefghij3\",\"headline\":{\"simpleText\":\"Reel\"}}},"
+        "{\"shortsLockupViewModel\":{\"onTap\":{\"reelWatchEndpoint\":{\"videoId\":\"abcdefghij4\"}},"
+        "\"overlayMetadata\":{\"primaryText\":{\"content\":\"Short\"}}}}]}");
+    int contents = [json field:@"contents" in:1];
+    assert([TLVideos(json, contents, NO) count] == 5);
+    NSArray *shorts = TLVideos(json, contents, YES);
+    assert([shorts count] == 3);
+    assert([[[shorts objectAtIndex:0] objectForKey:@"title"] isEqualToString:@"One minute"]);
+    assert([[[shorts objectAtIndex:1] objectForKey:@"title"] isEqualToString:@"Reel"]);
+    assert([[[shorts objectAtIndex:2] objectForKey:@"title"] isEqualToString:@"Short"]);
+    json = parse(@" { \"a\": [1, {\"x\":\"\\uD83D\\uDE00\"}, 3], \"b\":false }");
     int first = [json first:[json field:@"a" in:1]];
     int second = [json next:first];
     assert([[json string:[json field:@"x" in:second]] isEqualToString:@"\U0001f600"]);

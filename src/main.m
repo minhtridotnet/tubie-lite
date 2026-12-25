@@ -33,11 +33,15 @@ static void alert(NSString *message) {
     [view show];
 }
 
-typedef enum { Menu, Browse, Search, Local, Settings, Detail, Comments } Page;
+typedef enum { Menu, Library, Browse, Shorts, Search, Local, Settings, Detail, Comments } Page;
+
+static NSArray *destinations(void) {
+    return [NSArray arrayWithObjects:@"Home", Channels, @"Shorts", @"Search", @"Library", nil];
+}
 
 @interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate> {
     Page page;
-    NSString *input, *token;
+    NSString *input, *token, *query;
     NSMutableDictionary *video;
     NSArray *items;
     NSMutableDictionary *images, *loading;
@@ -48,11 +52,10 @@ typedef enum { Menu, Browse, Search, Local, Settings, Detail, Comments } Page;
     UIButton *play;
     UILabel *titleLabel, *descriptionLabel;
     UIPopoverController *popover;
-    BOOL retry;
+    BOOL retry, visible;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
 - (id)initVideo:(NSDictionary *)item;
-- (BOOL)isRootPage;
 @end
 
 @interface TLApp : NSObject <UIApplicationDelegate> {
@@ -61,6 +64,7 @@ typedef enum { Menu, Browse, Search, Local, Settings, Detail, Comments } Page;
     UIViewController *container;
 }
 - (void)open:(TLPage *)page;
+- (void)selectDestination:(NSUInteger)index;
 @end
 
 static TLApp *app(void) {
@@ -77,6 +81,8 @@ static BOOL pad(void) {
 - (void)clearImages;
 - (void)resolve;
 - (void)thumbnail:(NSString *)key;
+- (void)cancelRequest;
+- (void)loadIfNeeded;
 @end
 
 @implementation TLPage
@@ -91,10 +97,6 @@ static BOOL pad(void) {
     return self;
 }
 
-- (BOOL)isRootPage {
-    return page == Search || page == Settings || page == Local || (page == Browse && [input hasPrefix:@"FE"]);
-}
-
 - (id)initVideo:(NSDictionary *)item {
     if ((self = [self initWithPage:Detail title:@"Video" value:[item objectForKey:@"id"]]))
         video = [item mutableCopy];
@@ -102,7 +104,9 @@ static BOOL pad(void) {
 }
 
 - (void)dealloc {
+    search.delegate = nil;
     [input release];
+    [query release];
     [token release];
     [video release];
     [items release];
@@ -121,12 +125,18 @@ static BOOL pad(void) {
     [list retain];
     [items release];
     items = list;
-    [self.tableView reloadData];
+    if ([self isViewLoaded]) [self.tableView reloadData];
+}
+
+- (void)cancelRequest {
+    [request cancel];
+    [request release];
+    request = nil;
+    self.navigationItem.prompt = nil;
 }
 
 - (void)load:(TLAction)action value:(NSString *)value {
-    [request cancel];
-    [request release];
+    [self cancelRequest];
     request = [[TLJob start:action input:value delegate:self] retain];
     self.navigationItem.prompt = @"Loading...";
 }
@@ -134,35 +144,56 @@ static BOOL pad(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.rowHeight = 72;
-    if (page == Menu) {
+    if (page == Menu || page == Library) {
         self.tableView.rowHeight = 48;
-        [self setItems:[NSArray arrayWithObjects:@"Home", @"Trending", @"Search", Channels, History, Later, @"Settings", nil]];
+        [self setItems:page == Menu ? destinations() : [NSArray arrayWithObjects:History, Later, @"Settings", nil]];
     } else if (page == Settings) {
         [self setItems:[NSArray arrayWithObject:@"Force HLS (144p\u2013360p)"]];
     } else if (page == Search) {
-        search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)] autorelease];
+        search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
+        search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        search.text = query;
         search.delegate = self;
         search.placeholder = @"Search YouTube";
-        self.tableView.tableHeaderView = search;
+        self.navigationItem.titleView = search;
     } else if (page == Detail) {
         [self buildDetail];
-        [self load:TLDetail value:input];
-    } else if (page == Browse || page == Comments) {
-        [self load:page == Browse ? TLFeed : TLComments value:input];
+    } else if (page == Browse && [input isEqualToString:@"FEwhat_to_watch"]) {
+        self.navigationItem.title = @"Tubie Lite";
+        self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithTitle:@"Trending"
+            style:UIBarButtonItemStyleBordered target:self action:@selector(showTrending)] autorelease];
     }
+    if (pad()) [self loadIfNeeded];
+}
+
+- (void)showTrending {
+    [app() open:[[[TLPage alloc] initWithPage:Browse title:@"Trending" value:@"FEtrending"] autorelease]];
+}
+
+- (void)loadIfNeeded {
+    if (request || items) return;
+    if (page == Browse) [self load:TLFeed value:input];
+    else if (page == Shorts) [self load:TLShorts value:@"#shorts"];
+    else if (page == Comments) [self load:TLComments value:input];
+    else if (page == Detail) [self load:TLDetail value:input];
+    else if (page == Search && [query length]) [self load:TLSearch value:query];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    visible = YES;
     if (page == Local) [self setItems:library(input)];
     else if (page == Detail) [self layoutDetail];
-    if (page == Detail && !request && !token) [self load:TLDetail value:input];
+    [self loadIfNeeded];
+    if (items && page != Local) [self.tableView reloadData];
     if (page == Detail && !poster.image) [self thumbnail:input];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    visible = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [self cancelRequest];
     [search resignFirstResponder];
     [popover dismissPopoverAnimated:NO];
     [playback cancel];
@@ -185,18 +216,31 @@ static BOOL pad(void) {
     play = nil;
     titleLabel = nil;
     descriptionLabel = nil;
-    search = nil;
+    if (search) {
+        search.delegate = nil;
+        self.navigationItem.titleView = nil;
+        search = nil;
+    }
 }
 
 - (void)clearImages {
     for (TLJob *job in [loading allValues]) [job cancel];
     [loading removeAllObjects];
     [images removeAllObjects];
+    if ([self isViewLoaded]) {
+        for (UITableViewCell *cell in [self.tableView visibleCells]) cell.imageView.image = nil;
+    }
 }
 
 - (void)didReceiveMemoryWarning {
     [self clearImages];
-    if (poster.hidden) poster.image = nil;
+    if (!visible || poster.hidden) poster.image = nil;
+    if (!visible && (page == Browse || page == Shorts || page == Search || page == Comments)) {
+        [self cancelRequest];
+        [items release];
+        items = nil;
+        if ([self isViewLoaded]) [self.tableView reloadData];
+    }
     [super didReceiveMemoryWarning];
 }
 
@@ -206,10 +250,9 @@ static BOOL pad(void) {
 
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    [request cancel];
-    [request release];
-    request = nil;
-    self.navigationItem.prompt = nil;
+    [query release];
+    query = nil;
+    [self cancelRequest];
     [self setItems:nil];
     if ([text length] > 1) [self performSelector:@selector(suggest) withObject:nil afterDelay:0.4];
 }
@@ -221,7 +264,9 @@ static BOOL pad(void) {
 - (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [bar resignFirstResponder];
-    if ([bar.text length]) [self load:TLSearch value:bar.text];
+    [query release];
+    query = [bar.text copy];
+    if ([query length]) [self load:TLSearch value:query];
 }
 
 - (void)buildDetail {
@@ -299,7 +344,7 @@ static BOOL pad(void) {
     }
     UIActionSheet *menu = [[[UIActionSheet alloc] initWithTitle:nil delegate:(id)self cancelButtonTitle:@"Cancel" destructiveButtonTitle:nil
                                                otherButtonTitles:@"Toggle Watch Later", @"Toggle Subscription", @"Stats for Nerds", @"Stop", nil] autorelease];
-    [menu showInView:self.view];
+    [menu showFromTabBar:self.tabBarController.tabBar];
 }
 
 - (void)popoverAction:(UIButton *)button {
@@ -414,6 +459,7 @@ static BOOL pad(void) {
 }
 
 - (void)thumbnail:(NSString *)key {
+    if ((!visible && !pad()) || !key) return;
     if ([loading count] >= 2 || [loading objectForKey:key] || [images objectForKey:key]) return;
     [loading setObject:[TLJob start:TLThumbnail input:key delegate:self] forKey:key];
 }
@@ -434,6 +480,7 @@ static BOOL pad(void) {
     id item = [items objectAtIndex:path.row];
     if ([item isKindOfClass:[NSString class]]) {
         cell.textLabel.text = item;
+        if (page == Menu || page == Library) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (page == Settings) {
             UISwitch *toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
             toggle.on = [defaults() boolForKey:@"ForceHLS"];
@@ -466,14 +513,10 @@ static BOOL pad(void) {
     }
     id item = [items objectAtIndex:path.row];
     if (page == Menu) {
-        Page kind = Local;
-        NSString *value = item;
-        if (path.row < 2) {
-            kind = Browse;
-            value = path.row ? @"FEtrending" : @"FEwhat_to_watch";
-        } else if (path.row == 2) kind = Search;
-        else if (path.row == 6) kind = Settings;
-        [app() open:[[[TLPage alloc] initWithPage:kind title:item value:value] autorelease]];
+        [app() selectDestination:path.row];
+    } else if (page == Library) {
+        Page kind = [item isEqualToString:@"Settings"] ? Settings : Local;
+        [app() open:[[[TLPage alloc] initWithPage:kind title:item value:item] autorelease]];
     } else if (page == Search && [item isKindOfClass:[NSString class]]) {
         search.text = item;
         [self searchBarSearchButtonClicked:search];
@@ -495,18 +538,37 @@ static BOOL pad(void) {
 @end
 
 @implementation TLApp
+- (TLPage *)destination:(NSUInteger)index {
+    NSString *title = [destinations() objectAtIndex:index];
+    Page kind = Library;
+    NSString *value = nil;
+    if (index == 0) {
+        kind = Browse;
+        value = @"FEwhat_to_watch";
+    } else if (index == 1) {
+        kind = Local;
+        value = Channels;
+    } else if (index == 2) kind = Shorts;
+    else if (index == 3) kind = Search;
+    return [[[TLPage alloc] initWithPage:kind title:title value:value] autorelease];
+}
+
+- (void)selectDestination:(NSUInteger)index {
+    TLPage *page = [self destination:index];
+    [navigation setViewControllers:[NSArray arrayWithObject:page] animated:NO];
+}
+
 - (void)open:(TLPage *)page {
-    if (pad() && [page isRootPage])
-        [navigation setViewControllers:[NSArray arrayWithObject:page] animated:NO];
-    else [navigation pushViewController:page animated:YES];
+    UINavigationController *stack = navigation;
+    if (!pad()) stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
+    [stack pushViewController:page animated:YES];
 }
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
     window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-    TLPage *menu = [[[TLPage alloc] initWithPage:Menu title:@"Tubie Lite" value:nil] autorelease];
     if (pad()) {
-        TLPage *home = [[[TLPage alloc] initWithPage:Browse title:@"Home" value:@"FEwhat_to_watch"] autorelease];
-        navigation = [[UINavigationController alloc] initWithRootViewController:home];
+        TLPage *menu = [[[TLPage alloc] initWithPage:Menu title:@"Tubie Lite" value:nil] autorelease];
+        navigation = [[UINavigationController alloc] initWithRootViewController:[self destination:0]];
         sidebar = [[UINavigationController alloc] initWithRootViewController:menu];
         container = [[TLPadContainer alloc] init];
         CGRect bounds = container.view.bounds;
@@ -517,11 +579,26 @@ static BOOL pad(void) {
         [container.view addSubview:sidebar.view];
         [container.view addSubview:navigation.view];
     } else {
-        navigation = [[UINavigationController alloc] initWithRootViewController:menu];
-        container = [navigation retain];
+        UITabBarController *tabs = [[UITabBarController alloc] init];
+        NSMutableArray *stacks = [NSMutableArray arrayWithCapacity:5];
+        for (NSUInteger i = 0; i < [destinations() count]; i++) {
+            TLPage *page = [self destination:i];
+            UINavigationController *stack = [[UINavigationController alloc] initWithRootViewController:page];
+            NSString *icon = [@"Tab" stringByAppendingString:page.title];
+            stack.tabBarItem = [[[UITabBarItem alloc] initWithTitle:page.title image:[UIImage imageNamed:icon] tag:i] autorelease];
+            [stacks addObject:stack];
+            [stack release];
+        }
+        tabs.viewControllers = stacks;
+        tabs.selectedIndex = 0;
+        container = tabs;
     }
     if ([window respondsToSelector:@selector(setRootViewController:)]) window.rootViewController = container;
-    else [window addSubview:container.view];
+    else {
+        container.view.frame = [[UIScreen mainScreen] applicationFrame];
+        container.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [window addSubview:container.view];
+    }
     [window makeKeyAndVisible];
 }
 

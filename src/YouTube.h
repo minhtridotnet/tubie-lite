@@ -1,7 +1,7 @@
 #import "Media.h"
 
 typedef enum {
-    TLFeed, TLSearch, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail
+    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail
 } TLAction;
 
 @class TLJob;
@@ -23,3 +23,4 @@ typedef enum {
 @end
 
 BOOL TLVideoID(NSString *value);
+NSArray *TLVideos(TLJSON *json, int root, BOOL shortsOnly);

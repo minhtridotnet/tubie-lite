@@ -12,9 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test JSON and media selection
         run: |
-          clang -fno-objc-arc -fblocks -Isrc tests/media.m src/Media.m src/JSON.m -framework Foundation -o /tmp/fixtures
+          clang -fno-objc-arc -fblocks -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Isrc tests/media.m src/Media.m src/JSON.m src/VideoList.m -framework Foundation -o /tmp/fixtures
           /tmp/fixtures
   build:
+    needs: fixtures
     runs-on: ubuntu-22.04
     env:
       THEOS: /home/runner/theos

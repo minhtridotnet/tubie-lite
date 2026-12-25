@@ -11,7 +11,7 @@ assert info["CFBundleVersion"] == "0.1.0"
 assert info["UIDeviceFamily"] == [1, 2] and info["MinimumOSVersion"] == "3.1.3"
 assert "Copyright (c) 2026 Samcejko" in Path("LICENSE").read_text()
 assert "Mbed TLS" in Path("THIRD-PARTY-NOTICES.md").read_text()
-for file in Path("src").glob("*.[mh]"):
+for file in [*Path("src").glob("*.[mh]"), *Path("tests").glob("*.m")]:
     source = file.read_text(encoding="utf-8")
     forbidden = r'\^|dispatch_|NSJSONSerialization|UICollectionView|@\s*[\[\{0-9]|@(?:YES|NO)\b|__weak'
     match = re.search(forbidden, source)
@@ -24,8 +24,19 @@ for name, size in {"Default": (320,480), "Default@2x": (640,960), "Default-568h@
     assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">II", png, 16) == size
     length = struct.unpack_from(">I", png, 33)[0]
     assert len(zlib.decompress(png[41:41+length])) == (size[0]*3+1)*size[1]
+icons = {"Icon": 57, "Icon@2x": 114, "Icon-60@2x": 120, "Icon-60@3x": 180,
+         "Icon-72": 72, "Icon-72@2x": 144, "Icon-76": 76, "Icon-76@2x": 152}
+assert set(info["CFBundleIconFiles"]) == {name + ".png" for name in icons}
+for tab in ("Home", "Subscriptions", "Shorts", "Search", "Library"):
+    icons["Tab" + tab] = 30
+    icons["Tab" + tab + "@2x"] = 60
+for name, size in icons.items():
+    png = (resources / (name + ".png")).read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">II", png, 16) == (size, size)
+    if name.startswith("Tab"):
+        assert png[25] == 6, name
 for key in ("UILaunchImages", "UILaunchImages~ipad"):
     for entry in info[key]:
         name = entry["UILaunchImageName"]
         assert list(resources.glob(name+"@*x.png"))
-print("Bundle metadata, launch images, notices and source restrictions passed.")
+print("Bundle metadata, icons, launch images, notices and source restrictions passed.")

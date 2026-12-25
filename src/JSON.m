@@ -45,7 +45,8 @@ static BOOL readString(Reader *r) {
 static BOOL readValue(Reader *r, int depth, int parent) {
     int c = peek(r);
     if (depth > 96 || c <= 0 || r->count >= 160000) return NO;
-    if (r->count == r->capacity) {
+    // Index zero is reserved, so the first token starts at 1 with no storage.
+    if (r->count >= r->capacity) {
         int capacity = r->capacity ? r->capacity * 2 : 256;
         TLToken *storage = realloc(r->tokens, capacity * sizeof(TLToken));
         if (!storage) return NO;

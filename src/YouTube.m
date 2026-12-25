@@ -6,11 +6,6 @@ static NSString *visitor;
 static NSString * const Web = @"WEB";
 static NSString * const Safari = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
-BOOL TLVideoID(NSString *value) {
-    return [value length] == 11 && [value rangeOfCharacterFromSet:
-            [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"] invertedSet]].location == NSNotFound;
-}
-
 static NSString *quote(NSString *value) {
     NSMutableString *out = [NSMutableString stringWithString:@"\""];
     for (NSUInteger i = 0; i < [value length]; i++) {
@@ -78,39 +73,6 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
 
 static NSString *field(TLJSON *j, int node, NSString *key) {
     return [j string:[j field:key in:node]];
-}
-
-static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *seen) {
-    if (!node || [items count] >= 40) return;
-    int title = [j field:@"title" in:node];
-    NSString *videoID = field(j, node, @"videoId");
-    if (!title) {
-        int metadata = [j field:@"metadata" in:node];
-        title = [j find:@"title" in:metadata];
-        if (!title) title = [j field:@"primaryText" in:[j field:@"overlayMetadata" in:node]];
-        if (title && !videoID) videoID = [j string:[j find:@"videoId" in:[j field:@"onTap" in:node]]];
-    }
-    if (TLVideoID(videoID) && title && ![seen containsObject:videoID]) {
-        NSString *name = [j text:title];
-        if ([name length]) {
-            int byline = [j field:@"shortBylineText" in:node];
-            if (!byline) byline = [j field:@"ownerText" in:node];
-            if (!byline) byline = [j field:@"longBylineText" in:node];
-            NSString *channel = [j string:[j find:@"browseId" in:byline]] ?: @"";
-            [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:videoID, @"id", name, @"title",
-                [j text:byline], @"author", channel, @"channel", nil]];
-            [seen addObject:videoID];
-            return;
-        }
-    }
-    for (int child = [j first:node]; child && [items count] < 40; child = [j next:child])
-        videos(j, child, items, seen);
-}
-
-static NSArray *list(TLJSON *json, int root) {
-    NSMutableArray *items = [NSMutableArray array];
-    videos(json, root, items, [NSMutableSet set]);
-    return items;
 }
 
 static NSString *commentToken(TLJSON *json, int node) {
@@ -232,9 +194,9 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
         }
         return items;
     }
-    if (action == TLSearch) {
+    if (action == TLSearch || action == TLShorts) {
         TLJSON *j = call(@"search", [@"\"query\":" stringByAppendingString:quote(input)], Web, NULL);
-        return list(j, [j field:@"contents" in:1]);
+        return TLVideos(j, [j field:@"contents" in:1], action == TLShorts);
     }
     if (action == TLFeed) {
         NSArray *ids = [NSArray arrayWithObject:input];
@@ -244,7 +206,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
             if ([self cancelled]) break;
             NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
             TLJSON *j = call(@"browse", [@"\"browseId\":" stringByAppendingString:quote(browse)], Web, NULL);
-            NSArray *items = [list(j, [j field:@"contents" in:1]) retain];
+            NSArray *items = [TLVideos(j, [j field:@"contents" in:1], NO) retain];
             [page drain];
             if ([items count]) return [items autorelease];
             [items release];
@@ -269,7 +231,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
         if (!j) return nil;
         return [NSDictionary dictionaryWithObjectsAndKeys:[j text:description] ?: @"", @"description",
                 title ?: @"", @"title", author ?: @"", @"author", channel, @"channel",
-                commentToken(j, 1) ?: @"", @"comments", list(j, [j find:@"secondaryResults" in:1]), @"related", nil];
+                commentToken(j, 1) ?: @"", @"comments", TLVideos(j, [j find:@"secondaryResults" in:1], NO), @"related", nil];
     }
     return [self resolve];
 }

@@ -2,6 +2,8 @@
 import pathlib
 import plistlib
 import struct
+import subprocess
+import sys
 import zlib
 
 folder = pathlib.Path("Resources")
@@ -12,16 +14,14 @@ def chunk(name, data):
     return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
 
-def image(name, width, height, icon=False):
+def image(name, width, height):
     rows = bytearray()
     for y in range(height):
         rows.append(0)
         for x in range(width):
             u, v = (x - width / 2) / width, (y - height / 2) / width
-            red = icon or (abs(u) < 0.09 and abs(v) < 0.063)
+            red = abs(u) < 0.09 and abs(v) < 0.063
             triangle = -0.025 < u < 0.035 and abs(v) < (0.035 - u) * 0.64
-            if icon:
-                triangle = -0.13 < u < 0.22 and abs(v) < (0.22 - u) * 0.64
             rows.extend((255, 255, 255) if triangle or not red else (207, 30, 34))
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
@@ -30,8 +30,20 @@ def image(name, width, height, icon=False):
 
 icons = {"Icon": 57, "Icon@2x": 114, "Icon-60@2x": 120, "Icon-60@3x": 180,
          "Icon-72": 72, "Icon-72@2x": 144, "Icon-76": 76, "Icon-76@2x": 152}
-for name, size in icons.items():
-    image(name, size, size, True)
+
+def render_icons():
+    artwork = pathlib.Path(__file__).parent
+    jobs = [(artwork / "icon.svg", name, size) for name, size in icons.items()]
+    for tab in sorted((artwork / "tabs").glob("*.svg")):
+        jobs.extend([(tab, "Tab" + tab.stem, 30), (tab, "Tab" + tab.stem + "@2x", 60)])
+    for svg, name, size in jobs:
+        subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size),
+                        "-o", folder / (name + ".png"), svg], check=True)
+
+
+render_icons()
+if "--icons-only" in sys.argv:
+    sys.exit(0)
 
 launch = {"Default": (320, 480), "Default@2x": (640, 960),
           "Default-568h@2x": (640, 1136), "Default-Portrait~ipad": (768, 1004),
