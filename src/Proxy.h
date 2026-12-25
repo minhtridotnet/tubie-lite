@@ -13,4 +13,5 @@
 - (void)stop;
 - (NSString *)statistics;
 - (BOOL)failed;
+- (BOOL)sentMedia;
 @end

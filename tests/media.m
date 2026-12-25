@@ -23,6 +23,28 @@ static void checkLog(void) {
     assert([[NSData dataWithContentsOfFile:backup] length] == 256*1024);
     log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     assert([log hasSuffix:@"rotated\n"]);
+    long long before = -1;
+    NSString *page = TLReadLogPage(path, &before);
+    assert([page hasSuffix:@"rotated\n"] && !before);
+    NSMutableString *history = [NSMutableString string];
+    for (int i = 0; i < 22770; i++) [history appendFormat:@"entry %d\n", i];
+    assert([history writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    TLWriteLogEntry(path, @"last");
+    before = -1;
+    page = TLReadLogPage(path, &before);
+    assert([page hasSuffix:@"last\n"] && !before);
+    before = -1;
+    page = TLReadLogPage(backup, &before);
+    assert([page hasPrefix:@"entry 22769\n"] && before > 0 && [page length] <= 32768);
+    assert([page rangeOfString:@"entry 22769\n"].location < [page rangeOfString:@"entry 22768\n"].location);
+    NSString *older = TLReadLogPage(backup, &before);
+    assert([older length] && [older length] <= 32768);
+    while (before > 0) {
+        long long offset = before;
+        older = TLReadLogPage(backup, &before);
+        assert(before < offset);
+    }
+    assert([older hasSuffix:@"entry 0\n"]);
     [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
     [[NSFileManager defaultManager] removeItemAtPath:backup error:NULL];
 }
@@ -61,12 +83,19 @@ int main(void) {
         "{\"shortsLockupViewModel\":{\"onTap\":{\"reelWatchEndpoint\":{\"videoId\":\"abcdefghij4\"}},"
         "\"overlayMetadata\":{\"primaryText\":{\"content\":\"Short\"}}}}]}");
     int contents = [json field:@"contents" in:1];
-    assert([TLVideos(json, contents, NO) count] == 5);
-    NSArray *shorts = TLVideos(json, contents, YES);
+    assert([TLVideos(json, contents, TLAllVideos) count] == 5);
+    assert([TLVideos(json, contents, TLHomeVideos) count] == 3);
+    NSArray *shorts = TLVideos(json, contents, TLShortsOnly);
     assert([shorts count] == 3);
     assert([[[shorts objectAtIndex:0] objectForKey:@"title"] isEqualToString:@"One minute"]);
     assert([[[shorts objectAtIndex:1] objectForKey:@"title"] isEqualToString:@"Reel"]);
     assert([[[shorts objectAtIndex:2] objectForKey:@"title"] isEqualToString:@"Short"]);
+    json = parse(@"{\"contents\":["
+        "{\"reelShelfRenderer\":{\"items\":[{\"videoId\":\"abcdefghij1\",\"title\":\"Shelf\"}]}},"
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij2\",\"title\":\"Marked\",\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"SHORTS\"}}]}},"
+        "{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"contentId\":\"abcdefghij3\",\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Normal\"}}}}}]}");
+    NSArray *home = TLVideos(json, [json field:@"contents" in:1], TLHomeVideos);
+    assert([home count] == 1 && [[[home objectAtIndex:0] objectForKey:@"title"] isEqualToString:@"Normal"]);
     json = parse(@" { \"a\": [1, {\"x\":\"\\uD83D\\uDE00\"}, 3], \"b\":false }");
     int first = [json first:[json field:@"a" in:1]];
     int second = [json next:first];
@@ -85,21 +114,49 @@ int main(void) {
         "#EXT-X-STREAM-INF:RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"a\"\n360.m3u8\n"
         "#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS=\"avc1.4d401e,mp4a.40.2\"\n720.m3u8\n"
         "#EXT-X-STREAM-INF:RESOLUTION=320x180,CODECS=\"avc1.64001e,mp4a.40.2\"\nhigh.m3u8\n";
-    NSArray *variants = TLVariants(master, base);
+    NSArray *variants = TLVariants(master, base, NO);
     assert([variants count] == 1);
     TLStream *stream = [variants objectAtIndex:0];
     assert([[stream.audio path] isEqualToString:@"/a/fr.m3u8"]);
+    assert(![TLVariants(master, base, YES) count]);
+    NSString *combined = [master stringByAppendingString:
+        @"#EXT-X-STREAM-INF:RESOLUTION=320x180,CODECS=\"avc1.42001e,mp4a.40.2\"\n180.m3u8\n"
+        "#EXT-X-STREAM-INF:RESOLUTION=256x144,CODECS=\"avc1.42001e\"\n144.m3u8\n"];
+    variants = TLVariants(combined, base, YES);
+    assert([variants count] == 2);
+    TLStream *one = [variants objectAtIndex:0], *two = [variants objectAtIndex:1];
+    assert(one.legacy && !one.audio && !one.needsTrackProbe && two.needsTrackProbe);
+    unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,
+                                0x1b,0xe1,1,0xf0,0,0x0f,0xe1,2,0xf0,0};
+    assert(TLTransportTracks(packet, sizeof(packet)) == (TLTrackH264 | TLTrackAAC));
+    packet[22] = 0x06;
+    assert(TLTransportTracks(packet, sizeof(packet)) == TLTrackH264);
+    assert(!TLTransportTracks(packet, 187));
+    packet[7] = 255;
+    assert(!TLTransportTracks(packet, sizeof(packet)));
+    NSString *legacy = TLRewrite(@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:5\n#EXTINF:4.75,\n1.ts\n#EXT-X-ENDLIST\n",
+                                  base, @"v", [NSMutableDictionary dictionary], YES);
+    assert([legacy isEqualToString:@"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:5,\nv0.ts\n#EXT-X-ENDLIST\n"]);
+    NSData *body = [legacy dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *reply = TLPlaylistResponse(body, @"bytes=0-1", NO);
+    NSString *response = [[[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding] autorelease];
+    assert([response hasPrefix:@"HTTP/1.1 206"] && [response hasSuffix:@"Content-Length: 2\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n#E"]);
+    assert([response rangeOfString:@"Content-Range: bytes 0-1/"].location != NSNotFound);
+    assert([TLPlaylistResponse(body, @"bytes=0-1", YES) length] == [reply length]-2);
+    reply = TLPlaylistResponse(body, @"bytes=1000-", NO);
+    response = [[[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding] autorelease];
+    assert([response hasPrefix:@"HTTP/1.1 416"] && [response hasSuffix:@"\r\n\r\n"]);
     NSMutableString *live = [NSMutableString stringWithString:@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:50\n#EXT-X-DISCONTINUITY\n"];
     for (int i = 0; i < 12; i++) [live appendFormat:@"#EXTINF:5,\n../%d.ts\n", i];
     NSMutableDictionary *map = [NSMutableDictionary dictionary];
-    NSString *output = TLRewrite(live, base, @"http://127.0.0.1:1/x/", map);
+    NSString *output = TLRewrite(live, base, @"http://127.0.0.1:1/x/", map, NO);
     assert([map count] == 8 && [output rangeOfString:@"#EXT-X-MEDIA-SEQUENCE:54"].location != NSNotFound);
     assert([output rangeOfString:@"#EXT-X-DISCONTINUITY-SEQUENCE:1"].location != NSNotFound);
     assert([[[map objectForKey:@"http://127.0.0.1:1/x/54.ts"] path] isEqualToString:@"/4.ts"]);
     [live appendString:@"#EXT-X-ENDLIST\n"];
-    assert(TLRewrite(live, base, @"x", map) && [map count] == 20);
-    assert(!TLRewrite(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base, @"x", map));
-    assert(!TLRewrite(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base, @"x", map));
+    assert(TLRewrite(live, base, @"x", map, NO) && [map count] == 20);
+    assert(!TLRewrite(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base, @"x", map, NO));
+    assert(!TLRewrite(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base, @"x", map, YES));
     assert(TLValidRange(@"bytes=0-") && TLValidRange(@"bytes=-100") && TLValidRange(@"bytes=10-20"));
     assert(!TLValidRange(@"bytes=0-10,20-30") && !TLValidRange(@"bytes=-"));
     long long start, length;

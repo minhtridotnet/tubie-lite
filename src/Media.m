@@ -1,7 +1,9 @@
 #import "Media.h"
+#include <math.h>
 
 @implementation TLStream
 @synthesize url, audio, client, agent, format, variant, expires;
+@synthesize legacy, needsTrackProbe;
 - (void)dealloc {
     [url release];
     [audio release];
@@ -97,7 +99,7 @@ static NSURL *resolve(NSString *path, NSURL *base) {
     return [[url scheme] isEqualToString:@"https"] ? url : nil;
 }
 
-NSArray *TLVariants(NSString *master, NSURL *base) {
+NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
     NSMutableArray *variants = [NSMutableArray array];
     NSMutableDictionary *audio = [NSMutableDictionary dictionary];
     NSMutableDictionary *ranks = [NSMutableDictionary dictionary];
@@ -127,9 +129,12 @@ NSArray *TLVariants(NSString *master, NSURL *base) {
         NSString *group = [a objectForKey:@"AUDIO"];
         NSURL *sound = group ? [audio objectForKey:group] : nil;
         if (group && ![ranks objectForKey:group]) continue;
+        if (legacy && sound) continue;
         NSString *codecs = [a objectForKey:@"CODECS"];
         NSArray *dimensions = [[a objectForKey:@"RESOLUTION"] componentsSeparatedByString:@"x"];
-        if ([dimensions count] != 2 || !compatible(codecs, sound != nil)) continue;
+        BOOL probe = legacy && !compatible(codecs, NO);
+        if ([dimensions count] != 2) continue;
+        if (!compatible(codecs, sound != nil || probe) && !(legacy && ![codecs length])) continue;
         int height = MIN([[dimensions objectAtIndex:0] intValue], [[dimensions objectAtIndex:1] intValue]);
         if (height < 144 || height > 360 || [[a objectForKey:@"FRAME-RATE"] doubleValue] > 30.1) continue;
         NSURL *url = resolve(line, base);
@@ -137,9 +142,12 @@ NSArray *TLVariants(NSString *master, NSURL *base) {
         TLStream *stream = [[[TLStream alloc] init] autorelease];
         stream.url = url;
         stream.audio = sound;
+        stream.legacy = legacy;
+        stream.needsTrackProbe = probe;
         stream.format = [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
-        stream.variant = [NSString stringWithFormat:@"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%@,CODECS=\"%@\",AUDIO=\"audio\"",
-                          MAX(1, [[a objectForKey:@"BANDWIDTH"] intValue]), [a objectForKey:@"RESOLUTION"], codecs];
+        stream.variant = [NSString stringWithFormat:@"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%@,CODECS=\"%@\"%@",
+                          MAX(1, [[a objectForKey:@"BANDWIDTH"] intValue]), [a objectForKey:@"RESOLUTION"],
+                          codecs ?: @"", sound ? @",AUDIO=\"audio\"" : @""];
         int score = (group ? [[ranks objectForKey:group] intValue] : 1) * 1000 + height;
         NSUInteger index = 0;
         while (index < [variants count] && [[[variants objectAtIndex:index] objectForKey:@"score"] intValue] >= score) index++;
@@ -149,13 +157,39 @@ NSArray *TLVariants(NSString *master, NSURL *base) {
     return [variants valueForKey:@"stream"];
 }
 
-NSString *TLRewrite(NSString *text, NSURL *base, NSString *prefix, NSMutableDictionary *segments) {
+// Inspect complete program map sections in the initial transport packets.
+int TLTransportTracks(const unsigned char *bytes, NSUInteger length) {
+    for (NSUInteger offset = 0; offset + 188 <= length; offset += 188) {
+        const unsigned char *packet = bytes + offset;
+        if (packet[0] != 0x47 || !(packet[1] & 0x40) || !(packet[3] & 0x10)) continue;
+        unsigned pos = 4;
+        if (packet[3] & 0x20) pos += 1 + packet[4];
+        if (pos >= 188) continue;
+        pos += 1 + packet[pos];
+        if (pos + 12 > 188 || packet[pos] != 2 || !(packet[pos+1] & 0x80)) continue;
+        unsigned size = ((packet[pos+1] & 15) << 8) | packet[pos+2];
+        if (size < 13 || pos + 3 + size > 188) continue;
+        unsigned end = pos + 3 + size - 4;
+        pos += 12 + ((packet[pos+10] & 15) << 8) + packet[pos+11];
+        int tracks = 0;
+        while (pos + 5 <= end) {
+            if (packet[pos] == 0x1b) tracks |= TLTrackH264;
+            if (packet[pos] == 0x0f || packet[pos] == 0x11) tracks |= TLTrackAAC;
+            pos += 5 + ((packet[pos+3] & 15) << 8) + packet[pos+4];
+        }
+        if (pos == end && tracks) return tracks;
+    }
+    return 0;
+}
+
+NSString *TLRewrite(NSString *text, NSURL *base, NSString *prefix, NSMutableDictionary *segments, BOOL legacy) {
     if (![text hasPrefix:@"#EXTM3U"]) return nil;
     NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
     NSMutableArray *entries = [NSMutableArray array];
     NSMutableString *header = [NSMutableString stringWithString:@"#EXTM3U\n"];
     NSMutableString *tags = [NSMutableString string];
     long long sequence = 0, discontinuity = 0;
+    int target = 0;
     BOOL ended = NO;
     for (NSString *line in lines) {
         if (![line length] || [line isEqualToString:@"#EXTM3U"]) continue;
@@ -165,6 +199,15 @@ NSString *TLRewrite(NSString *text, NSURL *base, NSString *prefix, NSMutableDict
         if ([line hasPrefix:@"#EXT-X-MEDIA-SEQUENCE:"]) sequence = [[line substringFromIndex:22] longLongValue];
         else if ([line hasPrefix:@"#EXT-X-DISCONTINUITY-SEQUENCE:"]) discontinuity = [[line substringFromIndex:30] longLongValue];
         else if ([line isEqualToString:@"#EXT-X-ENDLIST"]) ended = YES;
+        else if (legacy && [line hasPrefix:@"#EXT-X-TARGETDURATION:"])
+            target = MAX(target, [[line substringFromIndex:22] intValue]);
+        else if (legacy && [line hasPrefix:@"#EXTINF:"]) {
+            double seconds = [[line substringFromIndex:8] doubleValue];
+            if (!isfinite(seconds) || seconds <= 0 || seconds > 86400) return nil;
+            int duration = MAX(1, (int)floor(seconds + 0.5));
+            target = MAX(target, duration);
+            [tags appendFormat:@"#EXTINF:%d,\n", duration];
+        } else if (legacy && ![line isEqualToString:@"#EXT-X-DISCONTINUITY"] && [line hasPrefix:@"#"]) continue;
         else if ([line hasPrefix:@"#EXT-X-TARGETDURATION:"] || [line hasPrefix:@"#EXT-X-VERSION:"] ||
                  [line hasPrefix:@"#EXT-X-PLAYLIST-TYPE:"]) [header appendFormat:@"%@\n", line];
         else if ([line hasPrefix:@"#EXTINF:"] || [line hasPrefix:@"#EXT-X-PROGRAM-DATE-TIME:"] ||
@@ -186,8 +229,9 @@ NSString *TLRewrite(NSString *text, NSURL *base, NSString *prefix, NSMutableDict
         NSString *entry = [[entries objectAtIndex:i] objectAtIndex:0];
         if ([entry rangeOfString:@"#EXT-X-DISCONTINUITY\n"].location != NSNotFound) discontinuity++;
     }
+    if (legacy) [header appendFormat:@"#EXT-X-TARGETDURATION:%d\n", target];
     [header appendFormat:@"#EXT-X-MEDIA-SEQUENCE:%lld\n", sequence + (long long)skip];
-    if (discontinuity) [header appendFormat:@"#EXT-X-DISCONTINUITY-SEQUENCE:%lld\n", discontinuity];
+    if (!legacy && discontinuity) [header appendFormat:@"#EXT-X-DISCONTINUITY-SEQUENCE:%lld\n", discontinuity];
     for (NSUInteger i = skip; i < [entries count]; i++) {
         NSArray *entry = [entries objectAtIndex:i];
         NSString *key = [NSString stringWithFormat:@"%@%lld.ts", prefix, sequence + (long long)i];
@@ -217,4 +261,23 @@ BOOL TLRange(NSString *range, long long total, long long *start, long long *leng
     long long end = [left length] && [right length] ? MIN(total-1, [right longLongValue]) : total-1;
     *length = end - *start + 1;
     return YES;
+}
+
+NSData *TLPlaylistResponse(NSData *body, NSString *range, BOOL head) {
+    long long total = [body length], start = 0, length = total;
+    NSString *status = @"200 OK", *contentRange = @"";
+    if (range) {
+        if (TLRange(range, total, &start, &length)) {
+            status = @"206 Partial Content";
+            contentRange = [NSString stringWithFormat:@"Content-Range: bytes %lld-%lld/%lld\r\n", start, start+length-1, total];
+        } else {
+            status = @"416 Range Not Satisfiable";
+            contentRange = [NSString stringWithFormat:@"Content-Range: bytes */%lld\r\n", total];
+            length = 0;
+        }
+    }
+    NSString *headers = [NSString stringWithFormat:@"HTTP/1.1 %@\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccept-Ranges: bytes\r\n%@Content-Length: %lld\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", status, contentRange, length];
+    NSMutableData *response = [NSMutableData dataWithData:[headers dataUsingEncoding:NSUTF8StringEncoding]];
+    if (!head && length) [response appendBytes:(const unsigned char *)[body bytes]+start length:(NSUInteger)length];
+    return response;
 }

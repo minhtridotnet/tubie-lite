@@ -13,7 +13,7 @@ typedef enum {
     TLAction action;
     NSString *input;
     id<TLJobDelegate> delegate;
-    BOOL forceHLS, cancelled;
+    BOOL forceHLS, cancelled, legacy;
     NSTimeInterval queued;
     id result;
 }
@@ -24,4 +24,5 @@ typedef enum {
 @end
 
 BOOL TLVideoID(NSString *value);
-NSArray *TLVideos(TLJSON *json, int root, BOOL shortsOnly);
+typedef enum { TLAllVideos, TLShortsOnly, TLHomeVideos } TLVideoFilter;
+NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter);

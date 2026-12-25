@@ -44,7 +44,7 @@ def bundle(read):
     assert info["CFBundleVersion"] == "0.1.0"
     assert info["UIDeviceFamily"] == [1, 2] and info["MinimumOSVersion"] == "3.1.3"
     for file in ["cacert.pem", "licenses/LICENSE", "licenses/MbedTLS.txt", "licenses/MPL-2.0.txt",
-                 "licenses/THIRD-PARTY-NOTICES.md", "Default-568h@2x.png", "Default-736h@3x.png"]:
+                 "licenses/THIRD-PARTY-NOTICES.md", "Default-568h@2x.png", "Default-736h@3x.png", "Placeholder.png"]:
         assert read(file)
     for tab in ("Home", "Subscriptions", "Shorts", "Search", "Library"):
         for suffix in ("", "@2x"):

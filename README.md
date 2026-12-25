@@ -15,7 +15,7 @@ With a configured Theos toolchain and the SDK in `$THEOS/sdks`, run `bash tools/
 
 ## Diagnostic logs
 
-Open **Library → Settings → Diagnostic Log** for the exact path. The current file is `Documents/TubieLite.log` inside the app's data directory. On iPhone OS 3.1.3 it normally appears at `/var/mobile/Applications/<app UUID>/Documents/TubieLite.log`. The UUID can change after reinstalling. The app keeps one previous file, `TubieLite.log.1`, and rotates at 256 KiB.
+Open **Library → Settings → Diagnostic Log** to read the latest entries on the device. Use **Older Entries** to read the preceding 32 KiB, **Refresh** to return to the newest entries, and **Previous Log** to inspect the rotated file. Tap **Path** for the full location of the selected file. The current file is `Documents/TubieLite.log` inside the app's data directory. On iPhone OS 3.1.3 it normally appears at `/var/mobile/Applications/<app UUID>/Documents/TubieLite.log`. The UUID can change after reinstalling. The app keeps one previous file, `TubieLite.log.1`, and rotates at 256 KiB.
 
 After reproducing the issue, copy the current file and the backup if present using a device file manager or SSH. To find the current file over SSH on an older device, run `find /var/mobile/Applications -name TubieLite.log`. Include the time of the attempt and the video ID if known.
 
@@ -27,9 +27,10 @@ Home, Subscriptions, Shorts, Search and Library appear as tabs on phones and in 
 
 Open a result or a `tubie:watch/VIDEO_ID` or `tubie:short/VIDEO_ID` link. The spinner on the thumbnail indicates stream resolution. Tap Play when it appears. Actions provides local Watch Later, channel subscriptions, playback statistics and Stop. Subscriptions store channels locally and load a channel when selected. Anonymous Home uses public topic feeds. Trending tries a public live feed if its first request returns no results.
 
-Playback requires a direct 360p H.264/AAC MP4 (itag 18) or a compatible 144p–360p MPEG-TS HLS rendition. Encrypted, adaptive-only MP4 and fragmented MP4 streams are excluded. The experimental Force HLS switch skips progressive MP4. The server determines which streams are available. Stats for Nerds shows the last session after fullscreen playback ends on 3.1.3.
+Playback requires a direct 360p H.264/AAC MP4 (itag 18) or a compatible 144p–360p MPEG-TS HLS rendition. On iPhone OS 3 and iOS 4, the audio and video must be in the same stream. When no compatible stream is available, the app shows **Cannot Play Video** and offers **Retry**. Encrypted, adaptive-only MP4 and fragmented MP4 streams are excluded. The experimental Force HLS switch skips progressive MP4. Stats for Nerds shows the last session after fullscreen playback ends on 3.1.3.
 
 - iPod touch 2nd generation on 3.1.3. Check the navigation and tab bars, scroll Home, try search suggestions and results, then switch tabs repeatedly. Open a video and test fullscreen play, seeking, return to detail, replay and the stats alert. Test forced HLS with a compatible stream.
 - iPad 1 on 3.2.2 in the emulator. Test the sidebar, rotation, popover actions and detail layout.
-- iPad 2 on 4.3.2 and iPhone 3GS on 4.3.5. Test inline play, pause, seeking, control hiding, fullscreen expansion and cleanup.
+- iPad 2 on 4.3.2 and iPhone 3GS on 4.3.5. Test inline play, pause, seeking, control hiding, fullscreen expansion and cleanup. On the 3GS, check the native fullscreen controls and return to the inline player.
+- Retest `hUOsDhkf8F8` on the iPod and 3GS. Check for sound and a visible Play button after completion. If no compatible stream is available, check for a single error dialog and a Retry button.
 - On later systems, check native resolution and repeated playback. On a compatible live stream, check that new segments continue playing as the playlist advances.

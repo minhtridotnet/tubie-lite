@@ -1,5 +1,6 @@
 #import "Player.h"
 #import "Diagnostics.h"
+#import <AudioToolbox/AudioSession.h>
 #include <math.h>
 
 @interface TLPlayer ()
@@ -13,6 +14,21 @@ static NSString *clockText(double seconds) {
     if (!isfinite(seconds) || seconds < 0 || seconds > 3600000) return @"--:--";
     int value = (int)seconds;
     return [NSString stringWithFormat:@"%d:%02d", value/60, value%60];
+}
+
+static BOOL activateAudio(void) {
+    static BOOL initialized = NO;
+    if (!initialized) {
+        OSStatus result = AudioSessionInitialize(NULL, NULL, NULL, NULL);
+        initialized = result == 0 || result == kAudioSessionAlreadyInitialized;
+        TLLog(@"audio initialize=%ld", (long)result);
+        if (!initialized) return NO;
+    }
+    UInt32 category = kAudioSessionCategory_MediaPlayback;
+    OSStatus configured = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
+    OSStatus activated = AudioSessionSetActive(TRUE);
+    TLLog(@"audio playback category=%ld active=%ld", (long)configured, (long)activated);
+    return activated == 0;
 }
 
 @implementation TLPlayer
@@ -50,6 +66,7 @@ static NSString *clockText(double seconds) {
         [self stop];
         return NO;
     }
+    audioActive = activateAudio();
     movie = [[MPMoviePlayerController alloc] initWithContentURL:url];
     if (!movie) {
         [self stop];
@@ -64,7 +81,7 @@ static NSString *clockText(double seconds) {
         movie.view.frame = self.bounds;
         movie.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self addSubview:movie.view];
-        UIButton *tap = [UIButton buttonWithType:UIButtonTypeCustom];
+        tap = [UIButton buttonWithType:UIButtonTypeCustom];
         tap.frame = self.bounds;
         tap.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [tap addTarget:self action:@selector(toggleControls) forControlEvents:UIControlEventTouchUpInside];
@@ -86,6 +103,10 @@ static NSString *clockText(double seconds) {
         [controls addSubview:timeLabel];
         [center addObserver:self selector:@selector(stateChanged:) name:MPMoviePlayerPlaybackStateDidChangeNotification object:movie];
         [center addObserver:self selector:@selector(loadChanged:) name:MPMoviePlayerLoadStateDidChangeNotification object:movie];
+        if (UI_USER_INTERFACE_IDIOM() != UIUserInterfaceIdiomPad) {
+            [center addObserver:self selector:@selector(enteredFullscreen:) name:MPMoviePlayerWillEnterFullscreenNotification object:movie];
+            [center addObserver:self selector:@selector(exitedFullscreen:) name:MPMoviePlayerDidExitFullscreenNotification object:movie];
+        }
         [self setNeedsLayout];
         [self showControls];
     } else {
@@ -126,8 +147,9 @@ static NSError *playbackError(NSNotification *note) {
     NSNumber *reason = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
     NSError *failure = playbackError(note);
     BOOL dismissed = reason && [reason intValue] == MPMovieFinishReasonUserExited;
+    BOOL startupFailed = !ready && ([proxy failed] || (!inlinePlayer && !reason && ![proxy sentMedia]));
     BOOL error = !dismissed && (failure || [reason intValue] == MPMovieFinishReasonPlaybackError ||
-                 [[note userInfo] objectForKey:@"error"] != nil || (!ready && [proxy failed]));
+                 [[note userInfo] objectForKey:@"error"] != nil || startupFailed);
     TLLog(@"player finished reason=%d error=%d domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
           reason ? [reason intValue] : -1, error, [failure domain] ?: @"none", (long)[failure code],
           ready, TLMillisSince(started), [proxy statistics]);
@@ -181,6 +203,7 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)showControls {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideControls) object:nil];
+    if ([self usingSystemFullscreen]) return;
     controls.hidden = NO;
     if (movie.playbackState == MPMoviePlaybackStatePlaying)
         [self performSelector:@selector(hideControls) withObject:nil afterDelay:3];
@@ -191,7 +214,35 @@ static NSError *playbackError(NSNotification *note) {
     else [self hideControls];
 }
 
+- (BOOL)usingSystemFullscreen {
+    return movie && (!inlinePlayer || (fullscreen && !home));
+}
+
+- (void)enteredFullscreen:(NSNotification *)note {
+    if (fullscreen) return;
+    fullscreen = YES;
+    tap.hidden = YES;
+    controls.hidden = YES;
+    stats.hidden = YES;
+    movie.controlStyle = MPMovieControlStyleFullscreen;
+    TLLog(@"player native fullscreen entered");
+}
+
+- (void)exitedFullscreen:(NSNotification *)note {
+    fullscreen = NO;
+    movie.controlStyle = MPMovieControlStyleNone;
+    tap.hidden = NO;
+    stats.hidden = NO;
+    [self showControls];
+    TLLog(@"player native fullscreen exited");
+}
+
 - (void)toggleFullscreen {
+    if (UI_USER_INTERFACE_IDIOM() != UIUserInterfaceIdiomPad) {
+        [self enteredFullscreen:nil];
+        [movie setFullscreen:YES animated:YES];
+        return;
+    }
     if (!fullscreen) {
         home = self.superview;
         smallFrame = self.frame;
@@ -244,11 +295,18 @@ static NSError *playbackError(NSNotification *note) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [timer invalidate];
     timer = nil;
-    if (fullscreen) [self toggleFullscreen];
+    if (fullscreen && home) [self toggleFullscreen];
+    else if (fullscreen) [movie setFullscreen:NO animated:NO];
+    fullscreen = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [movie stop];
     [movie release];
     movie = nil;
+    if (audioActive) {
+        OSStatus result = AudioSessionSetActive(FALSE);
+        TLLog(@"audio deactivate=%ld", (long)result);
+        audioActive = NO;
+    }
     if (proxy) lastStats = [[self statistics] copy];
     [proxy stop];
     [proxy release];
@@ -259,6 +317,7 @@ static NSError *playbackError(NSNotification *note) {
     videoID = nil;
     for (UIView *child in self.subviews) [child removeFromSuperview];
     controls = nil;
+    tap = nil;
     stats = nil;
     playButton = nil;
     expand = nil;

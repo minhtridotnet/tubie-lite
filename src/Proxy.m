@@ -36,6 +36,10 @@ static BOOL sendText(int fd, NSString *text) {
     @synchronized(self) { return failed; }
 }
 
+- (BOOL)sentMedia {
+    @synchronized(self) { return bytes > 0; }
+}
+
 - (NSURL *)start:(TLStream *)source {
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -153,12 +157,16 @@ static BOOL sendText(int fd, NSString *text) {
             range = [[line substringFromIndex:6] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     if (range && !TLValidRange(range)) return [self fail:fd code:416];
     NSString *kind = [key hasSuffix:@".m3u8"] ? @"playlist" : [key hasSuffix:@".ts"] ? @"segment" : @"mp4";
+    if ([key isEqualToString:@"master.m3u8"]) kind = @"master playlist";
+    else if ([key isEqualToString:@"video.m3u8"]) kind = @"video playlist";
+    else if ([key isEqualToString:@"audio.m3u8"]) kind = @"audio playlist";
+    else if ([key hasSuffix:@".ts"]) kind = [key hasPrefix:@"a"] ? @"audio segment" : @"video segment";
     TLLog(@"proxy %@ %@ range=%@", method, kind, range ?: @"none");
     NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
     if ([key hasSuffix:@".m3u8"] && stream.variant) {
         NSString *text = nil;
         if ([key isEqualToString:@"master.m3u8"] && stream.audio) {
-            text = [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@audio.m3u8\"\n%@\n%@video.m3u8\n", prefix, stream.variant, prefix];
+            text = [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@audio.m3u8\"\n%@\n%@video.m3u8\n", prefix, stream.variant, prefix];
         } else {
             BOOL audio = [key isEqualToString:@"audio.m3u8"];
             if (!audio && ![key isEqualToString:@"video.m3u8"]) return [self fail:fd code:404];
@@ -169,7 +177,7 @@ static BOOL sendText(int fd, NSString *text) {
             NSString *original = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
             NSString *base = [prefix stringByAppendingString:audio ? @"a" : @"v"];
             NSMutableDictionary *fresh = [NSMutableDictionary dictionary];
-            text = TLRewrite(original, http.url, base, fresh);
+            text = TLRewrite(original, http.url, base, fresh, stream.legacy);
             if (!text) return [self fail:fd code:502];
             @synchronized(self) {
                 if ([segments count] > 2048 && [fresh count] <= 8) [segments removeAllObjects];
@@ -177,9 +185,14 @@ static BOOL sendText(int fd, NSString *text) {
             }
         }
         NSData *body = [text dataUsingEncoding:NSUTF8StringEncoding];
-        TLLog(@"proxy playlist response=200 bytes=%lu", (unsigned long)[body length]);
-        sendText(fd, [NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: %lu\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", (unsigned long)[body length]]);
-        if (!head) sendAll(fd, [body bytes], (int)[body length]);
+        long long offset, length;
+        if (range && !TLRange(range, [body length], &offset, &length)) {
+            TLLog(@"proxy %@ response=416 total=%lu", kind, (unsigned long)[body length]);
+        } else {
+            TLLog(@"proxy %@ response=%d total=%lu", kind, range ? 206 : 200, (unsigned long)[body length]);
+        }
+        NSData *response = TLPlaylistResponse(body, range, head);
+        sendAll(fd, [response bytes], (int)[response length]);
         return;
     }
     NSURL *url = nil;
@@ -241,6 +254,6 @@ static BOOL sendText(int fd, NSString *text) {
             if (stopped) break;
         }
     }
-    TLLog(@"proxy transfer bytes=%llu", sent);
+    TLLog(@"proxy %@ transfer bytes=%llu", kind, sent);
 }
 @end

@@ -2,6 +2,7 @@
 #import "YouTube.h"
 #import "Diagnostics.h"
 #import "HTTP.h"
+#import "LogViewer.h"
 #include <sys/sysctl.h>
 
 #ifndef TL_BUILD_ID
@@ -38,6 +39,21 @@ static void save(NSString *key, NSDictionary *item, BOOL toggle) {
 static void alert(NSString *message) {
     UIAlertView *view = [[[UIAlertView alloc] initWithTitle:@"Tubie Lite" message:message delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
     [view show];
+}
+
+static void playbackAlert(NSString *message) {
+    UIAlertView *view = [[[UIAlertView alloc] initWithTitle:@"Cannot Play Video" message:message
+                        delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
+    [view show];
+}
+
+static UIImage *placeholder(void) {
+    static UIImage *image;
+    if (!image) {
+        NSString *path = [[NSBundle mainBundle] pathForResource:@"Placeholder" ofType:@"png"];
+        if (path) image = [[UIImage alloc] initWithContentsOfFile:path];
+    }
+    return image;
 }
 
 typedef enum { Menu, Library, Browse, Shorts, Search, Local, Settings, Detail, Comments } Page;
@@ -286,11 +302,14 @@ static UIImage *tabImage(NSString *title) {
     }
     [self loadIfNeeded];
     if (items && page != Local) [self.tableView reloadData];
-    if (page == Detail && !poster.image) [self thumbnail:input];
+    if (page == Detail && !poster.image) poster.image = placeholder();
+    if (page == Detail && poster.image == placeholder()) [self thumbnail:input];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    if ([player usingSystemFullscreen] && self.navigationController.topViewController == self &&
+        (!self.tabBarController || self.tabBarController.selectedViewController == self.navigationController)) return;
     visible = NO;
     TLLog(@"screen leave page=%@", pageName(page));
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
@@ -378,6 +397,7 @@ static UIImage *tabImage(NSString *title) {
     [header addSubview:player];
     poster = [[[UIImageView alloc] initWithFrame:player.frame] autorelease];
     poster.contentMode = UIViewContentModeScaleAspectFit;
+    poster.image = placeholder();
     [header addSubview:poster];
     [self thumbnail:input];
     play = [UIButton buttonWithType:UIButtonTypeRoundedRect];
@@ -387,12 +407,12 @@ static UIImage *tabImage(NSString *title) {
     [play setTitle:@"Play" forState:UIControlStateNormal];
     [play addTarget:self action:@selector(start) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:play];
-    play.hidden = YES;
+    play.hidden = !prepared;
     playSpinner = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
     playSpinner.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
     playSpinner.frame = CGRectMake(0, 0, 52, 52);
     [header addSubview:playSpinner];
-    [playSpinner startAnimating];
+    if (!prepared) [playSpinner startAnimating];
     titleLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
     titleLabel.numberOfLines = 0;
     titleLabel.font = [UIFont boldSystemFontOfSize:17];
@@ -470,7 +490,6 @@ static UIImage *tabImage(NSString *title) {
     } else if (index == 2) [player showStats];
     else if (index == 3) {
         [self resetPlayback];
-        [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
     }
 }
 
@@ -484,6 +503,7 @@ static UIImage *tabImage(NSString *title) {
     [playSpinner stopAnimating];
     poster.hidden = NO;
     play.hidden = NO;
+    [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
 }
 
 - (void)start {
@@ -522,7 +542,9 @@ static UIImage *tabImage(NSString *title) {
     starting = NO;
     [playSpinner stopAnimating];
     poster.hidden = NO;
+    if (!poster.image) poster.image = placeholder();
     play.hidden = NO;
+    [play setTitle:@"Play" forState:UIControlStateNormal];
     if (error && !retry && ![defaults() boolForKey:@"ForceHLS"]) {
         retry = YES;
         playWhenReady = YES;
@@ -532,7 +554,7 @@ static UIImage *tabImage(NSString *title) {
         [prepared release];
         prepared = nil;
         [play setTitle:@"Retry" forState:UIControlStateNormal];
-        alert(@"The system player could not open this stream.");
+        playbackAlert(@"The video could not be loaded. Please try again.");
     }
 }
 
@@ -540,7 +562,7 @@ static UIImage *tabImage(NSString *title) {
     if (job.action == TLThumbnail) {
         [loading removeObjectForKey:job.input];
         UIImage *image = result ? [UIImage imageWithData:result] : nil;
-        if (page == Detail && [job.input isEqualToString:input]) poster.image = image;
+        if (page == Detail && [job.input isEqualToString:input]) poster.image = image ?: placeholder();
         if (!image && result) TLLog(@"thumbnail decode failed video=%@", job.input);
         if ([imageOrder count] >= 8) {
             [images removeObjectForKey:[imageOrder objectAtIndex:0]];
@@ -554,8 +576,8 @@ static UIImage *tabImage(NSString *title) {
             id item = [items objectAtIndex:path.row];
             if (![item isKindOfClass:[NSDictionary class]] || [input isEqualToString:Channels]) continue;
             NSString *key = [item objectForKey:@"id"];
-            if ([key isEqual:job.input]) cell.imageView.image = image;
-            else if (!cell.imageView.image) [self thumbnail:key];
+            if ([key isEqual:job.input]) cell.imageView.image = image ?: placeholder();
+            else if (!cell.imageView.image || cell.imageView.image == placeholder()) [self thumbnail:key];
         }
         return;
     }
@@ -571,7 +593,7 @@ static UIImage *tabImage(NSString *title) {
             [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
             if (!prepared) {
                 TLLog(@"stream unavailable video=%@", input);
-                if (playWhenReady) alert(@"No compatible stream was found.");
+                playbackAlert(@"No compatible video with sound is available. Please try again.");
                 playWhenReady = NO;
             }
         }
@@ -652,7 +674,7 @@ static UIImage *tabImage(NSString *title) {
             cell.detailTextLabel.text = [item objectForKey:@"author"];
             NSString *key = [item objectForKey:@"id"];
             id image = [images objectForKey:key];
-            if (image != [NSNull null]) cell.imageView.image = image;
+            cell.imageView.image = image && image != [NSNull null] ? image : placeholder();
             [self thumbnail:key];
         }
     }
@@ -671,7 +693,8 @@ static UIImage *tabImage(NSString *title) {
     }
     id item = [items objectAtIndex:path.row];
     if (page == Settings && path.row == 1) {
-        alert([NSString stringWithFormat:@"%@\n\nPrevious log: TubieLite.log.1", TLLogPath()]);
+        TLLogViewer *viewer = [[[TLLogViewer alloc] init] autorelease];
+        [self.navigationController pushViewController:viewer animated:YES];
     } else if (page == Menu) {
         [app() selectDestination:path.row];
     } else if (page == Library) {

@@ -12,6 +12,46 @@ NSString *TLLogPath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/TubieLite.log"];
 }
 
+NSString *TLReadLogPage(NSString *path, long long *before) {
+    NSMutableData *data = nil;
+    long long start = 0;
+    @synchronized([NSFileManager class]) {
+        int fd = open([path fileSystemRepresentation], O_RDONLY);
+        if (fd < 0) return nil;
+        off_t end = lseek(fd, 0, SEEK_END);
+        if (end < 0) {
+            close(fd);
+            return nil;
+        }
+        if (*before >= 0 && *before <= end) end = *before;
+        start = MAX(0LL, end - 32768);
+        data = [NSMutableData dataWithLength:(NSUInteger)(end-start)];
+        ssize_t count = pread(fd, [data mutableBytes], [data length], (off_t)start);
+        close(fd);
+        if (count != end-start) return nil;
+    }
+    const unsigned char *bytes = [data bytes];
+    NSUInteger first = 0;
+    if (start) {
+        // Leave the incomplete first line for the next page, including its newline.
+        while (first < [data length] && bytes[first] != '\n') first++;
+        if (first == [data length]) return nil;
+        first++;
+    }
+    *before = start + first;
+    NSMutableString *output = [NSMutableString string];
+    NSUInteger end = [data length];
+    while (end > first) {
+        NSUInteger pos = end-1;
+        while (pos > first && bytes[pos-1] != '\n') pos--;
+        NSString *line = [[NSString alloc] initWithBytes:bytes+pos length:end-pos encoding:NSUTF8StringEncoding];
+        if (line) [output appendString:line];
+        [line release];
+        end = pos;
+    }
+    return output;
+}
+
 long TLMillisSince(NSTimeInterval start) {
     return (long)(([NSDate timeIntervalSinceReferenceDate] - start) * 1000);
 }

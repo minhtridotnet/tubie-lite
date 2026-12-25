@@ -33,6 +33,7 @@ icons = {"Icon": 57, "Icon@2x": 114, "Icon-60@2x": 120, "Icon-60@3x": 180,
 
 def render_icons():
     artwork = pathlib.Path(__file__).parent
+    subprocess.run(["rsvg-convert", "-o", folder / "Placeholder.png", artwork / "placeholder.svg"], check=True)
     jobs = [(artwork / "icon.svg", name, size) for name, size in icons.items()]
     for tab in sorted((artwork / "tabs").glob("*.svg")):
         jobs.extend([(tab, "Tab" + tab.stem, 30), (tab, "Tab" + tab.stem + "@2x", 60)])

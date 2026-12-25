@@ -35,6 +35,8 @@ for name, size in icons.items():
     assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">II", png, 16) == (size, size)
     if name.startswith("Tab"):
         assert png[25] == 6, name
+placeholder = (resources / "Placeholder.png").read_bytes()
+assert placeholder[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">II", placeholder, 16) == (120, 90)
 for key in ("UILaunchImages", "UILaunchImages~ipad"):
     for entry in info[key]:
         name = entry["UILaunchImageName"]

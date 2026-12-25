@@ -14,15 +14,17 @@
     NSString *videoID, *lastStats;
     id<TLPlayerDelegate> delegate;
     UIView *controls, *home;
+    UIButton *tap;
     UIButton *playButton, *expand;
     UISlider *slider;
     UILabel *timeLabel, *stats;
     NSTimer *timer;
     CGRect smallFrame;
-    BOOL inlinePlayer, seeking, fullscreen, ready;
+    BOOL inlinePlayer, seeking, fullscreen, ready, audioActive;
     NSTimeInterval started;
 }
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
 - (void)stop;
 - (void)showStats;
+- (BOOL)usingSystemFullscreen;
 @end
