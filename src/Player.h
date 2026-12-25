@@ -3,6 +3,7 @@
 #import "Proxy.h"
 
 @protocol TLPlayerDelegate <NSObject>
+- (void)playbackReady;
 - (void)playbackEnded:(BOOL)error;
 @end
 
@@ -18,7 +19,8 @@
     UILabel *timeLabel, *stats;
     NSTimer *timer;
     CGRect smallFrame;
-    BOOL inlinePlayer, seeking, fullscreen;
+    BOOL inlinePlayer, seeking, fullscreen, ready;
+    NSTimeInterval started;
 }
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
 - (void)stop;

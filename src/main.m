@@ -1,5 +1,12 @@
 #import "Player.h"
 #import "YouTube.h"
+#import "Diagnostics.h"
+#import "HTTP.h"
+#include <sys/sysctl.h>
+
+#ifndef TL_BUILD_ID
+#define TL_BUILD_ID "local"
+#endif
 
 static NSString * const History = @"History";
 static NSString * const Later = @"Watch Later";
@@ -35,6 +42,12 @@ static void alert(NSString *message) {
 
 typedef enum { Menu, Library, Browse, Shorts, Search, Local, Settings, Detail, Comments } Page;
 
+static NSString *pageName(Page page) {
+    static NSString * const names[] = {@"sidebar", @"library", @"browse", @"shorts", @"search",
+                                       @"local", @"settings", @"detail", @"comments"};
+    return names[page];
+}
+
 static NSArray *destinations(void) {
     return [NSArray arrayWithObjects:@"Home", Channels, @"Shorts", @"Search", @"Library", nil];
 }
@@ -45,14 +58,19 @@ static NSArray *destinations(void) {
     NSMutableDictionary *video;
     NSArray *items;
     NSMutableDictionary *images, *loading;
+    NSMutableArray *imageOrder;
     TLJob *request, *playback;
     TLPlayer *player;
     UIImageView *poster;
     UISearchBar *search;
     UIButton *play;
+    TLStream *prepared;
+    UIActivityIndicatorView *spinner, *playSpinner;
+    UILabel *message;
+    UIButton *retryButton;
     UILabel *titleLabel, *descriptionLabel;
     UIPopoverController *popover;
-    BOOL retry, visible;
+    BOOL retry, visible, starting, playWhenReady;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
 - (id)initVideo:(NSDictionary *)item;
@@ -75,6 +93,39 @@ static BOOL pad(void) {
     return UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad;
 }
 
+static void logDevice(void) {
+    UIDevice *device = [UIDevice currentDevice];
+    char machine[64] = {0};
+    size_t length = sizeof(machine)-1;
+    if (sysctlbyname("hw.machine", machine, &length, NULL, 0)) machine[0] = 0;
+    unsigned long long memory = 0;
+    length = sizeof(memory);
+    if (sysctlbyname("hw.memsize", &memory, &length, NULL, 0)) {
+        unsigned int physical = 0;
+        length = sizeof(physical);
+        if (!sysctlbyname("hw.physmem", &physical, &length, NULL, 0)) memory = physical;
+    }
+    UIScreen *screen = [UIScreen mainScreen];
+    CGSize size = screen.bounds.size;
+    CGFloat scale = [screen respondsToSelector:@selector(scale)] ? screen.scale : 1;
+    NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    TLLog(@"launch version=%@ build=%s model=%@ hardware=%s os=%@ arch=armv%d ramMiB=%llu screen=%dx%d scale=%.1f pad=%d forceHLS=%d",
+          version, TL_BUILD_ID, device.model, machine, device.systemVersion, __ARM_ARCH,
+          memory / 1048576, (int)size.width, (int)size.height, scale, pad(), [defaults() boolForKey:@"ForceHLS"]);
+}
+
+static UIImage *tabImage(NSString *title) {
+    NSString *name = [@"Tab" stringByAppendingString:title];
+    UIImage *image = [UIImage imageNamed:[name stringByAppendingString:@".png"]];
+    if (!image) {
+        NSString *path = [[NSBundle mainBundle] pathForResource:name ofType:@"png"];
+        if (path) image = [UIImage imageWithContentsOfFile:path];
+        TLLog(@"tab icon %@ fallback=%d bundled=%d", name, image != nil, path != nil);
+    }
+    if (!image) TLLog(@"tab icon %@ missing or undecodable", name);
+    return image;
+}
+
 @interface TLPage ()
 - (void)buildDetail;
 - (void)layoutDetail;
@@ -83,6 +134,9 @@ static BOOL pad(void) {
 - (void)thumbnail:(NSString *)key;
 - (void)cancelRequest;
 - (void)loadIfNeeded;
+- (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry;
+- (void)resetPlayback;
+- (void)startPrepared;
 @end
 
 @implementation TLPage
@@ -93,6 +147,7 @@ static BOOL pad(void) {
         input = [value copy];
         images = [[NSMutableDictionary alloc] init];
         loading = [[NSMutableDictionary alloc] init];
+        imageOrder = [[NSMutableArray alloc] init];
     }
     return self;
 }
@@ -112,6 +167,8 @@ static BOOL pad(void) {
     [items release];
     [images release];
     [loading release];
+    [imageOrder release];
+    [prepared release];
     [request cancel];
     [request release];
     [playback cancel];
@@ -132,13 +189,52 @@ static BOOL pad(void) {
     [request cancel];
     [request release];
     request = nil;
-    self.navigationItem.prompt = nil;
+    [self showStatus:nil loading:NO retry:NO];
+}
+
+- (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry {
+    if (page == Detail || ![self isViewLoaded]) return;
+    if (!text) {
+        [spinner stopAnimating];
+        message.hidden = YES;
+        retryButton.hidden = YES;
+        return;
+    }
+    if (!spinner) {
+        spinner = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray] autorelease];
+        message = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+        message.textAlignment = UITextAlignmentCenter;
+        message.font = [UIFont systemFontOfSize:15];
+        message.textColor = [UIColor grayColor];
+        message.backgroundColor = [UIColor clearColor];
+        retryButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+        [retryButton setTitle:@"Retry" forState:UIControlStateNormal];
+        [retryButton addTarget:self action:@selector(retryList) forControlEvents:UIControlEventTouchUpInside];
+        [self.tableView addSubview:spinner];
+        [self.tableView addSubview:message];
+        [self.tableView addSubview:retryButton];
+    }
+    CGRect bounds = self.tableView.bounds;
+    CGFloat x = CGRectGetMidX(bounds), y = CGRectGetMidY(bounds);
+    spinner.center = CGPointMake(x, y - 16);
+    message.frame = CGRectMake(bounds.origin.x, y + (loadingNow ? 4 : -22), bounds.size.width, 24);
+    retryButton.frame = CGRectMake(x - 45, y + 10, 90, 40);
+    message.hidden = NO;
+    message.text = text;
+    retryButton.hidden = !canRetry;
+    if (loadingNow) [spinner startAnimating];
+    else [spinner stopAnimating];
+}
+
+- (void)retryList {
+    [self setItems:nil];
+    [self loadIfNeeded];
 }
 
 - (void)load:(TLAction)action value:(NSString *)value {
     [self cancelRequest];
     request = [[TLJob start:action input:value delegate:self] retain];
-    self.navigationItem.prompt = @"Loading...";
+    [self showStatus:@"Loading\u2026" loading:YES retry:NO];
 }
 
 - (void)viewDidLoad {
@@ -148,7 +244,7 @@ static BOOL pad(void) {
         self.tableView.rowHeight = 48;
         [self setItems:page == Menu ? destinations() : [NSArray arrayWithObjects:History, Later, @"Settings", nil]];
     } else if (page == Settings) {
-        [self setItems:[NSArray arrayWithObject:@"Force HLS (144p\u2013360p)"]];
+        [self setItems:[NSArray arrayWithObjects:@"Force HLS (144p\u2013360p)", @"Diagnostic Log", nil]];
     } else if (page == Search) {
         search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
         search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -182,8 +278,12 @@ static BOOL pad(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     visible = YES;
+    TLLog(@"screen appear page=%@", pageName(page));
     if (page == Local) [self setItems:library(input)];
-    else if (page == Detail) [self layoutDetail];
+    else if (page == Detail) {
+        [self layoutDetail];
+        if (!playback && !prepared && !starting) [self resolve];
+    }
     [self loadIfNeeded];
     if (items && page != Local) [self.tableView reloadData];
     if (page == Detail && !poster.image) [self thumbnail:input];
@@ -192,18 +292,12 @@ static BOOL pad(void) {
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     visible = NO;
+    TLLog(@"screen leave page=%@", pageName(page));
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self cancelRequest];
     [search resignFirstResponder];
     [popover dismissPopoverAnimated:NO];
-    [playback cancel];
-    [playback release];
-    playback = nil;
-    [player stop];
-    poster.hidden = NO;
-    play.hidden = NO;
-    play.enabled = YES;
-    [play setTitle:@"Play" forState:UIControlStateNormal];
+    [self resetPlayback];
     [self clearImages];
 }
 
@@ -214,6 +308,10 @@ static BOOL pad(void) {
     player = nil;
     poster = nil;
     play = nil;
+    playSpinner = nil;
+    spinner = nil;
+    message = nil;
+    retryButton = nil;
     titleLabel = nil;
     descriptionLabel = nil;
     if (search) {
@@ -227,12 +325,15 @@ static BOOL pad(void) {
     for (TLJob *job in [loading allValues]) [job cancel];
     [loading removeAllObjects];
     [images removeAllObjects];
+    [imageOrder removeAllObjects];
     if ([self isViewLoaded]) {
         for (UITableViewCell *cell in [self.tableView visibleCells]) cell.imageView.image = nil;
     }
 }
 
 - (void)didReceiveMemoryWarning {
+    TLLog(@"memory warning page=%@ visible=%d", pageName(page), visible);
+    [TLHTTP clearIdleConnections];
     [self clearImages];
     if (!visible || poster.hidden) poster.image = nil;
     if (!visible && (page == Browse || page == Shorts || page == Search || page == Comments)) {
@@ -286,6 +387,12 @@ static BOOL pad(void) {
     [play setTitle:@"Play" forState:UIControlStateNormal];
     [play addTarget:self action:@selector(start) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:play];
+    play.hidden = YES;
+    playSpinner = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
+    playSpinner.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    playSpinner.frame = CGRectMake(0, 0, 52, 52);
+    [header addSubview:playSpinner];
+    [playSpinner startAnimating];
     titleLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
     titleLabel.numberOfLines = 0;
     titleLabel.font = [UIFont boldSystemFontOfSize:17];
@@ -297,6 +404,7 @@ static BOOL pad(void) {
     self.tableView.tableHeaderView = header;
     self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithTitle:@"Actions" style:UIBarButtonItemStyleBordered target:self action:@selector(actions)] autorelease];
     [self layoutDetail];
+    if (pad() && !playback && !prepared) [self resolve];
 }
 
 - (void)layoutDetail {
@@ -306,6 +414,7 @@ static BOOL pad(void) {
     if (player.superview == header) player.frame = CGRectMake(0, 0, width, height);
     poster.frame = CGRectMake(0, 0, width, height);
     play.center = CGPointMake(width/2, height/2);
+    playSpinner.center = play.center;
     titleLabel.text = [video objectForKey:@"title"] ?: input;
     descriptionLabel.text = [video objectForKey:@"description"];
     for (UILabel *label in [NSArray arrayWithObjects:titleLabel, descriptionLabel, nil]) {
@@ -320,6 +429,7 @@ static BOOL pad(void) {
 
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)old {
     if (page == Detail) [self layoutDetail];
+    if (message && !message.hidden) [self showStatus:message.text loading:[spinner isAnimating] retry:!retryButton.hidden];
 }
 
 - (void)actions {
@@ -359,35 +469,71 @@ static BOOL pad(void) {
         else alert(@"Channel information is unavailable.");
     } else if (index == 2) [player showStats];
     else if (index == 3) {
-        [playback cancel];
-        [playback release];
-        playback = nil;
-        [player stop];
-        [play setTitle:@"Play" forState:UIControlStateNormal];
-        poster.hidden = NO;
-        play.hidden = NO;
-        play.enabled = YES;
+        [self resetPlayback];
+        [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
     }
+}
+
+- (void)resetPlayback {
+    [playback cancel];
+    [playback release];
+    playback = nil;
+    [player stop];
+    starting = NO;
+    playWhenReady = NO;
+    [playSpinner stopAnimating];
+    poster.hidden = NO;
+    play.hidden = NO;
 }
 
 - (void)start {
     retry = NO;
-    [self resolve];
+    if (!prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
+        playWhenReady = prepared != nil;
+        [self resolve];
+    } else [self startPrepared];
 }
 
 - (void)resolve {
-    play.enabled = NO;
-    [play setTitle:@"Loading..." forState:UIControlStateNormal];
+    if (playback) return;
+    [prepared release];
+    prepared = nil;
+    play.hidden = YES;
+    [playSpinner startAnimating];
     playback = [[TLJob start:retry ? TLRetryHLS : TLPlay input:input delegate:self] retain];
 }
 
+- (void)startPrepared {
+    starting = YES;
+    playWhenReady = NO;
+    play.hidden = YES;
+    poster.hidden = YES;
+    [playSpinner startAnimating];
+    retry = prepared.variant != nil;
+    if (![player start:prepared video:input delegate:self]) [self playbackEnded:YES];
+}
+
+- (void)playbackReady {
+    [playSpinner stopAnimating];
+    save(History, video, NO);
+}
+
 - (void)playbackEnded:(BOOL)error {
+    starting = NO;
+    [playSpinner stopAnimating];
     poster.hidden = NO;
     play.hidden = NO;
     if (error && !retry && ![defaults() boolForKey:@"ForceHLS"]) {
         retry = YES;
+        playWhenReady = YES;
+        TLLog(@"player retrying with HLS");
         [self resolve];
-    } else if (error) alert(@"The system player could not open this stream.");
+    } else if (error) {
+        [prepared release];
+        prepared = nil;
+        [play setTitle:@"Retry" forState:UIControlStateNormal];
+        alert(@"The system player could not open this stream.");
+    }
 }
 
 - (void)job:(TLJob *)job finished:(id)result {
@@ -395,7 +541,12 @@ static BOOL pad(void) {
         [loading removeObjectForKey:job.input];
         UIImage *image = result ? [UIImage imageWithData:result] : nil;
         if (page == Detail && [job.input isEqualToString:input]) poster.image = image;
-        if ([images count] >= 8) [images removeAllObjects];
+        if (!image && result) TLLog(@"thumbnail decode failed video=%@", job.input);
+        if ([imageOrder count] >= 8) {
+            [images removeObjectForKey:[imageOrder objectAtIndex:0]];
+            [imageOrder removeObjectAtIndex:0];
+        }
+        [imageOrder addObject:job.input];
         [images setObject:image ?: (id)[NSNull null] forKey:job.input];
         for (UITableViewCell *cell in [self.tableView visibleCells]) {
             NSIndexPath *path = [self.tableView indexPathForCell:cell];
@@ -404,28 +555,32 @@ static BOOL pad(void) {
             if (![item isKindOfClass:[NSDictionary class]] || [input isEqualToString:Channels]) continue;
             NSString *key = [item objectForKey:@"id"];
             if ([key isEqual:job.input]) cell.imageView.image = image;
-            else [self thumbnail:key];
+            else if (!cell.imageView.image) [self thumbnail:key];
         }
         return;
     }
     if (job == playback) {
         [playback release];
         playback = nil;
-        play.enabled = YES;
-        [play setTitle:@"Play" forState:UIControlStateNormal];
-        if (!result) alert(@"No compatible 360p MP4 or 144p\u2013360p MPEG-TS stream was found.");
-        else if ([player start:result video:input delegate:self]) {
-            poster.hidden = YES;
-            play.hidden = YES;
-            retry = [result variant] != nil;
-            save(History, video, NO);
-        } else alert(@"Could not start the local player.");
+        prepared = [result retain];
+        if (prepared) TLLog(@"stream selected video=%@ client=%@ format=%@", input, prepared.client, prepared.format);
+        if (prepared && playWhenReady) [self startPrepared];
+        else {
+            [playSpinner stopAnimating];
+            play.hidden = NO;
+            [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
+            if (!prepared) {
+                TLLog(@"stream unavailable video=%@", input);
+                if (playWhenReady) alert(@"No compatible stream was found.");
+                playWhenReady = NO;
+            }
+        }
         return;
     }
     if (job != request) return;
     [request release];
     request = nil;
-    self.navigationItem.prompt = nil;
+    [self showStatus:nil loading:NO retry:NO];
     if (page == Detail) {
         for (NSString *key in [NSArray arrayWithObjects:@"title", @"author", @"description", @"channel", nil])
             if ([[result objectForKey:key] length]) [video setObject:[result objectForKey:key] forKey:key];
@@ -435,8 +590,10 @@ static BOOL pad(void) {
         [self setItems:[result objectForKey:@"related"]];
     } else {
         [self setItems:result];
-        if (![items count] && job.action != TLSuggest)
-            self.navigationItem.prompt = page == Comments ? @"No comments available" : @"No videos available";
+        if (![items count] && job.action != TLSuggest) {
+            NSString *text = !result ? @"Could not load" : page == Comments ? @"No comments available" : @"No videos available";
+            [self showStatus:text loading:NO retry:YES];
+        }
     }
 }
 
@@ -481,7 +638,8 @@ static BOOL pad(void) {
     if ([item isKindOfClass:[NSString class]]) {
         cell.textLabel.text = item;
         if (page == Menu || page == Library) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        if (page == Settings) {
+        if (page == Settings && path.row == 1) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if (page == Settings && path.row == 0) {
             UISwitch *toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
             toggle.on = [defaults() boolForKey:@"ForceHLS"];
             [toggle addTarget:self action:@selector(change:) forControlEvents:UIControlEventValueChanged];
@@ -512,7 +670,9 @@ static BOOL pad(void) {
         return;
     }
     id item = [items objectAtIndex:path.row];
-    if (page == Menu) {
+    if (page == Settings && path.row == 1) {
+        alert([NSString stringWithFormat:@"%@\n\nPrevious log: TubieLite.log.1", TLLogPath()]);
+    } else if (page == Menu) {
         [app() selectDestination:path.row];
     } else if (page == Library) {
         Page kind = [item isEqualToString:@"Settings"] ? Settings : Local;
@@ -565,6 +725,7 @@ static BOOL pad(void) {
 }
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
+    logDevice();
     window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     if (pad()) {
         TLPage *menu = [[[TLPage alloc] initWithPage:Menu title:@"Tubie Lite" value:nil] autorelease];
@@ -584,8 +745,7 @@ static BOOL pad(void) {
         for (NSUInteger i = 0; i < [destinations() count]; i++) {
             TLPage *page = [self destination:i];
             UINavigationController *stack = [[UINavigationController alloc] initWithRootViewController:page];
-            NSString *icon = [@"Tab" stringByAppendingString:page.title];
-            stack.tabBarItem = [[[UITabBarItem alloc] initWithTitle:page.title image:[UIImage imageNamed:icon] tag:i] autorelease];
+            stack.tabBarItem = [[[UITabBarItem alloc] initWithTitle:page.title image:tabImage(page.title) tag:i] autorelease];
             [stacks addObject:stack];
             [stack release];
         }

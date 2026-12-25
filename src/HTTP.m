@@ -1,4 +1,5 @@
 #import "HTTP.h"
+#import "Diagnostics.h"
 #include <pthread.h>
 #include <psa/crypto.h>
 #include <sys/socket.h>
@@ -9,14 +10,19 @@
 static mbedtls_x509_crt roots;
 static pthread_once_t initializeTLS = PTHREAD_ONCE_INIT;
 static BOOL ready;
+static NSMutableArray *idleConnections;
 
 static void loadRoots(void) {
     mbedtls_x509_crt_init(&roots);
-    if (psa_crypto_init() != 0) return;
+    if (psa_crypto_init() != 0) {
+        TLLog(@"TLS initialization failed");
+        return;
+    }
     NSString *path = [[NSBundle mainBundle] pathForResource:@"cacert" ofType:@"pem"];
     NSMutableData *pem = [NSMutableData dataWithContentsOfFile:path];
     [pem appendBytes:"" length:1];
     ready = mbedtls_x509_crt_parse(&roots, [pem bytes], [pem length]) >= 0 && roots.raw.len != 0;
+    TLLog(@"TLS trust store ready=%d", ready);
 }
 
 @implementation TLHTTP
@@ -45,6 +51,7 @@ static void loadRoots(void) {
 }
 
 - (BOOL)connect {
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     pthread_once(&initializeTLS, loadRoots);
     if (!ready || ![[url scheme] isEqualToString:@"https"] || ![[url host] length] ||
         [url user] || ([url port] && [[url port] intValue] != 443)) return NO;
@@ -56,21 +63,32 @@ static void loadRoots(void) {
     mbedtls_ssl_conf_ca_chain(&config, &roots, NULL);
     mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
     mbedtls_ssl_conf_read_timeout(&config, 15000);
-    if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host) ||
-        mbedtls_net_connect(&socket, host, "443", MBEDTLS_NET_PROTO_TCP)) return NO;
+    if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host)) return NO;
+    int error = mbedtls_net_connect(&socket, host, "443", MBEDTLS_NET_PROTO_TCP);
+    if (error) {
+        TLLog(@"TCP failed code=%d elapsed=%ldms", error, TLMillisSince(start));
+        return NO;
+    }
+    long tcp = TLMillisSince(start);
     int enabled = 1;
     struct timeval timeout = { 15, 0 };
     setsockopt(socket.fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
     setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     mbedtls_ssl_set_bio(&ssl, &socket, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
-    return mbedtls_ssl_handshake(&ssl) == 0;
+    error = mbedtls_ssl_handshake(&ssl);
+    TLLog(@"connect tcp=%ldms tls=%ldms code=%d verify=%u", tcp, TLMillisSince(start)-tcp,
+          error, (unsigned)mbedtls_ssl_get_verify_result(&ssl));
+    return error == 0;
 }
 
 - (BOOL)write:(NSData *)data {
     NSUInteger offset = 0;
     while (offset < [data length]) {
         int n = mbedtls_ssl_write(&ssl, (const unsigned char *)[data bytes] + offset, [data length] - offset);
-        if (n <= 0) return NO;
+        if (n <= 0) {
+            TLLog(@"TLS write failed code=%d", n);
+            return NO;
+        }
         offset += n;
     }
     return YES;
@@ -81,6 +99,7 @@ static void loadRoots(void) {
     cursor = 0;
     available = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
     if (available == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) available = 0;
+    if (available < 0) TLLog(@"TLS read failed code=%d", available);
     return available;
 }
 
@@ -107,7 +126,7 @@ static void loadRoots(void) {
     if ([absolute length] < 8 || [absolute rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound) return NO;
     NSRange slash = [absolute rangeOfString:@"/" options:0 range:NSMakeRange(8, [absolute length]-8)];
     NSString *path = slash.location == NSNotFound ? @"/" : [absolute substringFromIndex:slash.location];
-    NSMutableString *head = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: close\r\nAccept-Encoding: identity\r\n", method, path, [url host]];
+    NSMutableString *head = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: %@\r\nAccept-Encoding: identity\r\n", method, path, [url host], keepAlive ? @"keep-alive" : @"close"];
     for (NSString *key in fields) {
         NSString *value = [fields objectForKey:key];
         if ([value rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound) return NO;
@@ -118,6 +137,7 @@ static void loadRoots(void) {
     if (![self write:[head dataUsingEncoding:NSUTF8StringEncoding]] || ![self write:body]) return NO;
     NSString *line = [self line];
     if (![line hasPrefix:@"HTTP/1."] || [line length] < 12) return NO;
+    keepAlive = keepAlive && [line hasPrefix:@"HTTP/1.1"];
     status = [[line substringFromIndex:9] intValue];
     NSMutableDictionary *response = [NSMutableDictionary dictionary];
     for (int i = 0; i < 100; i++) {
@@ -128,6 +148,8 @@ static void loadRoots(void) {
             chunked = [[[headers objectForKey:@"transfer-encoding"] lowercaseString] isEqualToString:@"chunked"];
             NSString *size = [headers objectForKey:@"content-length"];
             remaining = size && !chunked ? [size longLongValue] : -1;
+            NSString *connection = [[headers objectForKey:@"connection"] lowercaseString];
+            if ((!chunked && remaining < 0) || [connection isEqualToString:@"close"]) keepAlive = NO;
             if (chunked) [response removeObjectForKey:@"content-length"];
             return YES;
         }
@@ -144,16 +166,92 @@ static void loadRoots(void) {
     for (int i = 0; i < 5 && target; i++) {
         TLHTTP *http = [[self alloc] init];
         http->url = [[target absoluteURL] retain];
+        NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
         if (![http connect] || ![http request:method fields:fields body:body]) {
+            TLLog(@"HTTP %@ failed elapsed=%ldms", method, TLMillisSince(start));
             [http release];
             return nil;
         }
+        TLLog(@"HTTP %@ status=%d headers=%ldms", method, http->status, TLMillisSince(start));
         NSString *location = [http->headers objectForKey:@"location"];
         if (http->status < 300 || http->status >= 400 || !location || body) return [http autorelease];
         target = [[NSURL URLWithString:location relativeToURL:target] absoluteURL];
         [http release];
     }
     return nil;
+}
+
++ (void)clearIdleConnections {
+    @synchronized(self) { [idleConnections removeAllObjects]; }
+}
+
++ (TLHTTP *)takeConnection:(NSURL *)target {
+    @synchronized(self) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        for (NSInteger i = (NSInteger)[idleConnections count]-1; i >= 0; i--) {
+            TLHTTP *http = [idleConnections objectAtIndex:i];
+            if (now - http->idleSince > 10) {
+                [idleConnections removeObjectAtIndex:i];
+                continue;
+            }
+            if (![[http->url host] isEqualToString:[target host]]) continue;
+            [http retain];
+            [idleConnections removeObjectAtIndex:i];
+            [http->url release];
+            http->url = [target retain];
+            [http->headers release];
+            http->headers = nil;
+            http->status = 0;
+            http->remaining = 0;
+            return http;
+        }
+    }
+    return nil;
+}
+
++ (NSData *)fetch:(NSURL *)target headers:(NSDictionary *)fields body:(NSData *)body limit:(NSUInteger)limit {
+    // Only fixed-origin API and thumbnail requests use the pool. Media streams own their sockets.
+    NSString *host = [target host];
+    if (![[target scheme] isEqualToString:@"https"] || [target user] || [target port] ||
+        (![host isEqualToString:@"www.youtube.com"] && ![host isEqualToString:@"i.ytimg.com"]))
+        return [[self open:target method:body ? @"POST" : @"GET" headers:fields body:body] dataWithLimit:limit];
+    NSString *method = body ? @"POST" : @"GET";
+    TLHTTP *http = [self takeConnection:target];
+    BOOL reused = http != nil;
+    for (;;) {
+        NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+        if (!http) {
+            http = [[self alloc] init];
+            http->url = [target retain];
+            http->keepAlive = YES;
+            if (![http connect]) {
+                TLLog(@"HTTP %@ connect failed", method);
+                [http release];
+                return nil;
+            }
+        }
+        BOOL received = [http request:method fields:fields body:body];
+        TLLog(@"HTTP %@ status=%d reused=%d headers=%ldms", method, http->status, reused, TLMillisSince(start));
+        if (!received && reused && !http->status) {
+            TLLog(@"HTTP stale connection, retrying");
+            [http release];
+            http = nil;
+            reused = NO;
+            continue;
+        }
+        NSData *data = received ? [http dataWithLimit:limit] : nil;
+        if (data && http->keepAlive && !http->remaining && http->cursor == http->available &&
+            !mbedtls_ssl_get_bytes_avail(&http->ssl)) {
+            @synchronized(self) {
+                if (!idleConnections) idleConnections = [[NSMutableArray alloc] init];
+                if ([idleConnections count] == 2) [idleConnections removeObjectAtIndex:0];
+                http->idleSince = [NSDate timeIntervalSinceReferenceDate];
+                [idleConnections addObject:http];
+            }
+        }
+        [http release];
+        return data;
+    }
 }
 
 - (int)read:(void *)bytes length:(int)length {
@@ -166,8 +264,16 @@ static void loadRoots(void) {
         chunk = strtoll(start, &end, 16);
         if (end == start || chunk < 0 || (*end && *end != ';')) return -1;
         if (!chunk) {
-            remaining = 0;
-            return 0;
+            // Consume the entire trailer before this connection can serve another response.
+            for (int i = 0; i < 32; i++) {
+                NSString *trailer = [self line];
+                if (!trailer) return -1;
+                if (![trailer length]) {
+                    remaining = 0;
+                    return 0;
+                }
+            }
+            return -1;
         }
     }
     int n = [self fill];
@@ -186,14 +292,22 @@ static void loadRoots(void) {
 }
 
 - (NSData *)dataWithLimit:(NSUInteger)limit {
-    if (status != 200 || remaining > (long long)limit) return nil;
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    if (status != 200 || remaining > (long long)limit) {
+        TLLog(@"HTTP body skipped status=%d size=%lld", status, remaining);
+        return nil;
+    }
     NSMutableData *body = [NSMutableData data];
     unsigned char bytes[4096];
     int n;
     while ((n = [self read:bytes length:sizeof(bytes)]) > 0) {
-        if ([body length] + n > limit) return nil;
+        if ([body length] + n > limit) {
+            TLLog(@"HTTP body exceeds limit=%lu", (unsigned long)limit);
+            return nil;
+        }
         [body appendBytes:bytes length:n];
     }
+    TLLog(@"HTTP body bytes=%lu elapsed=%ldms result=%d", (unsigned long)[body length], TLMillisSince(start), n);
     return n < 0 ? nil : body;
 }
 @end

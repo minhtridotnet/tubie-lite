@@ -46,6 +46,10 @@ def bundle(read):
     for file in ["cacert.pem", "licenses/LICENSE", "licenses/MbedTLS.txt", "licenses/MPL-2.0.txt",
                  "licenses/THIRD-PARTY-NOTICES.md", "Default-568h@2x.png", "Default-736h@3x.png"]:
         assert read(file)
+    for tab in ("Home", "Subscriptions", "Shorts", "Search", "Library"):
+        for suffix in ("", "@2x"):
+            name = f"Tab{tab}{suffix}.png"
+            assert read(name) == (Path("Resources") / name).read_bytes(), name
     executable = read("TubieLite")
     check(executable)
     return executable

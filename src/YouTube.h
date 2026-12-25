@@ -14,6 +14,7 @@ typedef enum {
     NSString *input;
     id<TLJobDelegate> delegate;
     BOOL forceHLS, cancelled;
+    NSTimeInterval queued;
     id result;
 }
 @property(nonatomic,readonly) TLAction action;

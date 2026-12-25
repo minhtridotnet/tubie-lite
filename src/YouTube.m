@@ -1,5 +1,6 @@
 #import "YouTube.h"
 #import "HTTP.h"
+#import "Diagnostics.h"
 #include <string.h>
 
 static NSString *visitor;
@@ -61,8 +62,11 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
     NSString *body = [NSString stringWithFormat:@"{\"context\":{\"client\":{\"clientName\":\"%@\",\"clientVersion\":\"%@\",\"hl\":\"en\",\"gl\":\"US\",\"userAgent\":%@%@%@}%@},%@}",
                       profile, version, quote(agent), device, visitorField, extra, parameters];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/youtubei/v1/%@?prettyPrint=false", endpoint]];
-    TLHTTP *http = [TLHTTP open:url method:@"POST" headers:headers body:[body dataUsingEncoding:NSUTF8StringEncoding]];
-    TLJSON *json = [TLJSON parse:[http dataWithLimit:3*1024*1024]];
+    TLLog(@"API %@ client=%@", endpoint, profile);
+    NSData *data = [TLHTTP fetch:url headers:headers body:[body dataUsingEncoding:NSUTF8StringEncoding] limit:3*1024*1024];
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    TLJSON *json = [TLJSON parse:data];
+    TLLog(@"API %@ parsed=%d elapsed=%ldms", endpoint, json != nil, TLMillisSince(start));
     NSString *fresh = [json string:[json field:@"visitorData" in:[json field:@"responseContext" in:1]]];
     if ([fresh length]) @synchronized([TLJob class]) {
         [visitor release];
@@ -127,6 +131,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
     job->action = kind;
     job->input = [value copy];
     job->delegate = [target retain];
+    job->queued = [NSDate timeIntervalSinceReferenceDate];
     job->forceHLS = kind == TLRetryHLS || [[NSUserDefaults standardUserDefaults] boolForKey:@"ForceHLS"];
     [NSThread detachNewThreadSelector:@selector(run) toTarget:job withObject:nil];
     return job;
@@ -165,7 +170,14 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
     while (active >= 3 && ![self cancelled]) [slots wait];
     active++;
     [slots unlock];
-    if (![self cancelled]) result = [[self load] retain];
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    if (![self cancelled]) {
+        static NSString * const actions[] = {@"feed", @"search", @"shorts", @"suggest", @"detail",
+                                             @"comments", @"play", @"retry-hls", @"thumbnail"};
+        TLLog(@"job action=%@ queue=%ldms", actions[action], TLMillisSince(queued));
+        result = [[self load] retain];
+        TLLog(@"job action=%@ success=%d cancelled=%d elapsed=%ldms", actions[action], result != nil, [self cancelled], TLMillisSince(start));
+    }
     [slots lock];
     active--;
     [slots broadcast];
@@ -176,8 +188,9 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
 
 - (id)load {
     if (action == TLThumbnail) {
-        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/mqdefault.jpg", input]];
-        return [[TLHTTP open:url method:@"GET" headers:nil body:nil] dataWithLimit:128*1024];
+        NSData *image = [TLHTTP fetch:TLThumbnailURL(input) headers:nil body:nil limit:64*1024];
+        if (!image) TLLog(@"thumbnail failed video=%@", input);
+        return image;
     }
     if (action == TLSuggest) {
         NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl=en&gl=US&q=%@", escape(input)]];
@@ -196,27 +209,40 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
     }
     if (action == TLSearch || action == TLShorts) {
         TLJSON *j = call(@"search", [@"\"query\":" stringByAppendingString:quote(input)], Web, NULL);
-        return TLVideos(j, [j field:@"contents" in:1], action == TLShorts);
+        if (!j) return nil;
+        NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+        NSArray *items = TLVideos(j, [j field:@"contents" in:1], action == TLShorts);
+        TLLog(@"search shorts=%d results=%lu extract=%ldms", action == TLShorts, (unsigned long)[items count], TLMillisSince(start));
+        return items;
     }
     if (action == TLFeed) {
         NSArray *ids = [NSArray arrayWithObject:input];
-        if ([input isEqualToString:@"FEwhat_to_watch"] || [input isEqualToString:@"FEtrending"])
-            ids = [NSArray arrayWithObjects:input, @"UC-9-kyTW8ZkZNDHQJ6FgpwQ", @"UCYfdidRxbB8Qhf0Nx7ioOYw", @"UC4R8DWoMoI7CAwX8_LjQHig", nil];
+        if ([input isEqualToString:@"FEwhat_to_watch"])
+            ids = [NSArray arrayWithObjects:@"UC-9-kyTW8ZkZNDHQJ6FgpwQ", @"UCYfdidRxbB8Qhf0Nx7ioOYw", nil];
+        else if ([input isEqualToString:@"FEtrending"])
+            ids = [NSArray arrayWithObjects:input, @"UC4R8DWoMoI7CAwX8_LjQHig", nil];
+        BOOL received = NO;
         for (NSString *browse in ids) {
             if ([self cancelled]) break;
             NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
+            TLLog(@"browse source=%@", browse);
             TLJSON *j = call(@"browse", [@"\"browseId\":" stringByAppendingString:quote(browse)], Web, NULL);
+            if (j) received = YES;
+            NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
             NSArray *items = [TLVideos(j, [j field:@"contents" in:1], NO) retain];
+            TLLog(@"browse results=%lu extract=%ldms", (unsigned long)[items count], TLMillisSince(start));
             [page drain];
             if ([items count]) return [items autorelease];
             [items release];
         }
-        return nil;
+        return received ? [NSArray array] : nil;
     }
     if (action == TLComments) {
         TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, NULL);
+        if (!j) return nil;
         NSMutableArray *comments = [NSMutableArray array];
         commentText(j, 1, comments);
+        TLLog(@"comments count=%lu", (unsigned long)[comments count]);
         return comments;
     }
     if (action == TLDetail) {
@@ -237,6 +263,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
 }
 
 - (TLStream *)resolve {
+    TLLog(@"resolve video=%@ forceHLS=%d", input, forceHLS);
     NSMutableArray *fallbacks = [NSMutableArray array];
     NSString *params = [NSString stringWithFormat:@"\"videoId\":%@,\"contentCheckOk\":true,\"racyCheckOk\":true", quote(input)];
     for (NSString *client in [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", nil]) {
@@ -244,20 +271,25 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
         NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
         NSString *agent = nil;
         TLJSON *json = call(@"player", params, client, &agent);
+        int streaming = [json field:@"streamingData" in:1];
+        NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
+        NSString *hls = field(json, streaming, @"hlsManifestUrl");
         NSURL *mp4 = forceHLS ? nil : TLProgressive(json);
+        TLLog(@"player client=%@ status=%@ progressive=%d hls=%d", client, status ?: @"missing", mp4 != nil, [hls length] > 0);
         TLStream *stream = [[TLStream alloc] init];
         stream.agent = agent;
         stream.client = client;
+        double ttl = [field(json, streaming, @"expiresInSeconds") doubleValue];
+        stream.expires = [NSDate timeIntervalSinceReferenceDate] + (ttl > 0 ? ttl : 300);
         if (mp4) {
             stream.url = mp4;
             stream.format = @"MP4 360p (itag 18)";
             [page drain];
             return [stream autorelease];
         }
-        NSString *hls = field(json, [json field:@"streamingData" in:1], @"hlsManifestUrl");
         if ([hls hasPrefix:@"https://"]) {
             stream.url = [NSURL URLWithString:hls];
-            [fallbacks addObject:stream];
+            if (stream.url) [fallbacks addObject:stream];
         }
         [stream release];
         [page drain];
@@ -266,12 +298,18 @@ static BOOL validPlaylist(NSURL *url, NSString *agent) {
         if ([self cancelled]) return nil;
         NSURL *base = nil;
         NSString *master = playlist(source.url, source.agent, &base);
-        for (TLStream *variant in TLVariants(master, base)) {
+        NSArray *variants = TLVariants(master, base);
+        TLLog(@"HLS client=%@ compatible variants=%lu", source.client, (unsigned long)[variants count]);
+        for (TLStream *variant in variants) {
             if ([self cancelled]) return nil;
             if (!validPlaylist(variant.url, source.agent) ||
-                (variant.audio && !validPlaylist(variant.audio, source.agent))) continue;
+                (variant.audio && !validPlaylist(variant.audio, source.agent))) {
+                TLLog(@"HLS rejected format=%@", variant.format);
+                continue;
+            }
             variant.agent = source.agent;
             variant.client = source.client;
+            variant.expires = source.expires;
             return variant;
         }
     }

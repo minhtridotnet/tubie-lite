@@ -1,10 +1,12 @@
 #import "Player.h"
+#import "Diagnostics.h"
 #include <math.h>
 
 @interface TLPlayer ()
 - (void)update;
 - (void)showControls;
 - (NSString *)statistics;
+- (void)markReady;
 @end
 
 static NSString *clockText(double seconds) {
@@ -35,6 +37,8 @@ static NSString *clockText(double seconds) {
 
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target {
     [self stop];
+    started = [NSDate timeIntervalSinceReferenceDate];
+    ready = NO;
     [lastStats release];
     lastStats = nil;
     delegate = target;
@@ -54,6 +58,7 @@ static NSString *clockText(double seconds) {
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(finished:) name:MPMoviePlayerPlaybackDidFinishNotification object:movie];
     inlinePlayer = [movie respondsToSelector:@selector(view)];
+    TLLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
     if (inlinePlayer) {
         movie.controlStyle = MPMovieControlStyleNone;
         movie.view.frame = self.bounds;
@@ -79,23 +84,61 @@ static NSString *clockText(double seconds) {
         timeLabel.backgroundColor = [UIColor clearColor];
         timeLabel.textAlignment = UITextAlignmentCenter;
         [controls addSubview:timeLabel];
-        [center addObserver:self selector:@selector(stateChanged) name:MPMoviePlayerPlaybackStateDidChangeNotification object:movie];
+        [center addObserver:self selector:@selector(stateChanged:) name:MPMoviePlayerPlaybackStateDidChangeNotification object:movie];
+        [center addObserver:self selector:@selector(loadChanged:) name:MPMoviePlayerLoadStateDidChangeNotification object:movie];
         [self setNeedsLayout];
         [self showControls];
+    } else {
+        [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
     [movie play];
     return YES;
 }
 
+static NSError *playbackError(NSNotification *note) {
+    for (id value in [[note userInfo] allValues])
+        if ([value isKindOfClass:[NSError class]]) return value;
+    return nil;
+}
+
+- (void)markReady {
+    if (ready || !movie) return;
+    ready = YES;
+    TLLog(@"player ready elapsed=%ldms", TLMillisSince(started));
+    [delegate playbackReady];
+}
+
+- (void)preloaded:(NSNotification *)note {
+    NSError *error = playbackError(note);
+    TLLog(@"legacy preload domain=%@ code=%ld", [error domain] ?: @"none", (long)[error code]);
+    if (error) [self finished:note];
+    else [self markReady];
+}
+
+- (void)loadChanged:(NSNotification *)note {
+    MPMovieLoadState state = movie.loadState;
+    TLLog(@"player load state=%lu", (unsigned long)state);
+    if (state & (MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK)) [self markReady];
+}
+
 - (void)finished:(NSNotification *)note {
-    BOOL error = [[[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"] intValue] == MPMovieFinishReasonPlaybackError ||
-                 [[note userInfo] objectForKey:@"error"] != nil;
+    if (note.object != movie) return;
+    NSNumber *reason = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
+    NSError *failure = playbackError(note);
+    BOOL dismissed = reason && [reason intValue] == MPMovieFinishReasonUserExited;
+    BOOL error = !dismissed && (failure || [reason intValue] == MPMovieFinishReasonPlaybackError ||
+                 [[note userInfo] objectForKey:@"error"] != nil || (!ready && [proxy failed]));
+    TLLog(@"player finished reason=%d error=%d domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
+          reason ? [reason intValue] : -1, error, [failure domain] ?: @"none", (long)[failure code],
+          ready, TLMillisSince(started), [proxy statistics]);
     [self stop];
     [delegate playbackEnded:error];
 }
 
-- (void)stateChanged {
+- (void)stateChanged:(NSNotification *)note {
+    TLLog(@"player state=%ld", (long)movie.playbackState);
     BOOL playing = movie.playbackState == MPMoviePlaybackStatePlaying;
+    if (playing) [self markReady];
     [playButton setTitle:playing ? @"II" : @">" forState:UIControlStateNormal];
     [timer invalidate];
     timer = nil;
@@ -196,6 +239,7 @@ static NSString *clockText(double seconds) {
 }
 
 - (void)stop {
+    if (movie) TLLog(@"player stop ready=%d proxy=%@", ready, [proxy statistics]);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [timer invalidate];

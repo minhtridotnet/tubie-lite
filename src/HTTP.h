@@ -13,7 +13,8 @@
     unsigned char buffer[4096];
     int cursor, available, status;
     long long remaining, chunk;
-    BOOL chunked;
+    BOOL chunked, keepAlive;
+    NSTimeInterval idleSince;
     NSDictionary *headers;
     NSURL *url;
 }
@@ -21,6 +22,8 @@
 @property(nonatomic,readonly) NSURL *url;
 @property(nonatomic,readonly) NSDictionary *headers;
 + (TLHTTP *)open:(NSURL *)url method:(NSString *)method headers:(NSDictionary *)headers body:(NSData *)body;
++ (NSData *)fetch:(NSURL *)url headers:(NSDictionary *)headers body:(NSData *)body limit:(NSUInteger)limit;
++ (void)clearIdleConnections;
 - (int)read:(void *)bytes length:(int)length;
 - (NSData *)dataWithLimit:(NSUInteger)limit;
 @end

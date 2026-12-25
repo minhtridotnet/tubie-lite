@@ -1,12 +1,42 @@
 #import "YouTube.h"
+#import "Diagnostics.h"
 #include <assert.h>
 
 static TLJSON *parse(NSString *text) {
     return [TLJSON parse:[text dataUsingEncoding:NSUTF8StringEncoding]];
 }
 
+static void checkLog(void) {
+    NSString *name = [[NSProcessInfo processInfo] globallyUniqueString];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    NSString *backup = [path stringByAppendingString:@".1"];
+    TLWriteLogEntry(path, @"request elapsed=32ms");
+    TLWriteLogEntry(path, @"https://example.org/media?sig=private");
+    TLWriteLogEntry(path, @"visitorData=private");
+    TLWriteLogEntry(path, @"proxy token=private");
+    NSString *log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    assert([log rangeOfString:@"request elapsed=32ms"].location != NSNotFound);
+    assert([log rangeOfString:@"private"].location == NSNotFound);
+    assert([[log componentsSeparatedByString:@"[redacted]"] count] == 4);
+    assert([[NSMutableData dataWithLength:256*1024] writeToFile:path atomically:YES]);
+    TLWriteLogEntry(path, @"rotated");
+    assert([[NSData dataWithContentsOfFile:backup] length] == 256*1024);
+    log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    assert([log hasSuffix:@"rotated\n"]);
+    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    [[NSFileManager defaultManager] removeItemAtPath:backup error:NULL];
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    checkLog();
+    assert([[TLThumbnailURL(@"abcdefghijk") absoluteString] isEqualToString:@"https://i.ytimg.com/vi/abcdefghijk/default.jpg"]);
+    NSString *route = @"/abcd1234/";
+    assert([TLProxyKey(@"/abcd1234/video.mp4", route) isEqualToString:@"video.mp4"]);
+    assert([TLProxyKey(@"/abcd1234/video.m3u8", route) isEqualToString:@"video.m3u8"]);
+    assert([TLProxyKey(@"/abcd1234/v34.ts", route) isEqualToString:@"v34.ts"]);
+    assert(!TLProxyKey(@"/abcd12345/video.mp4", route) && !TLProxyKey(route, route));
+    assert(!TLProxyKey(@"/abcd1234/video.mp4", @"/abcd1234"));
     TLJSON *json = parse(@"{}");
     assert(json && ![json first:1]);
     NSMutableString *feed = [NSMutableString stringWithString:@"{\"contents\":["];

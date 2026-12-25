@@ -1,0 +1,70 @@
+#import "Diagnostics.h"
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <time.h>
+#include <sys/time.h>
+
+NSString *TLLogPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/TubieLite.log"];
+}
+
+long TLMillisSince(NSTimeInterval start) {
+    return (long)(([NSDate timeIntervalSinceReferenceDate] - start) * 1000);
+}
+
+void TLWriteLogEntry(NSString *path, NSString *message) {
+    // Callers log structured fields only. Drop accidental URLs and credentials wholesale.
+    NSString *lower = [message lowercaseString];
+    if ([lower rangeOfString:@"://"].location != NSNotFound ||
+        [lower rangeOfString:@"?"].location != NSNotFound ||
+        [lower rangeOfString:@"visitor"].location != NSNotFound ||
+        [lower rangeOfString:@"token"].location != NSNotFound ||
+        [lower rangeOfString:@"authorization"].location != NSNotFound ||
+        [lower rangeOfString:@"cookie"].location != NSNotFound ||
+        [lower rangeOfString:@"/videoplayback"].location != NSNotFound ||
+        [message rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound)
+        message = @"[redacted]";
+    if ([message length] > 512) message = [message substringToIndex:512];
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    struct tm utc;
+    gmtime_r(&now.tv_sec, &utc);
+    char date[24];
+    strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &utc);
+    NSString *line = [NSString stringWithFormat:@"%s.%03ldZ %@\n", date, (long)now.tv_usec/1000, message];
+    NSData *entry = [line dataUsingEncoding:NSUTF8StringEncoding];
+    const char *name = [path fileSystemRepresentation];
+    @synchronized([NSFileManager class]) {
+        struct stat info;
+        if (stat(name, &info) == 0 && info.st_size + [entry length] > 256 * 1024) {
+            NSString *backup = [path stringByAppendingString:@".1"];
+            if (rename(name, [backup fileSystemRepresentation]) != 0) return;
+        }
+        int fd = open(name, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd < 0) return;
+        const unsigned char *data = [entry bytes];
+        NSUInteger remaining = [entry length];
+        while (remaining) {
+            ssize_t n = write(fd, data, remaining);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            data += n;
+            remaining -= n;
+        }
+        close(fd);
+    }
+}
+
+void TLLog(NSString *format, ...) {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[[NSString alloc] initWithFormat:format arguments:args] autorelease];
+    va_end(args);
+    TLWriteLogEntry(TLLogPath(), message);
+    [pool drain];
+}

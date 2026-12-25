@@ -1,7 +1,7 @@
 #import "Media.h"
 
 @implementation TLStream
-@synthesize url, audio, client, agent, format, variant;
+@synthesize url, audio, client, agent, format, variant, expires;
 - (void)dealloc {
     [url release];
     [audio release];
@@ -12,6 +12,15 @@
     [super dealloc];
 }
 @end
+
+NSString *TLProxyKey(NSString *path, NSString *route) {
+    if (![route hasSuffix:@"/"] || ![path hasPrefix:route] || [path length] <= [route length]) return nil;
+    return [path substringFromIndex:[route length]];
+}
+
+NSURL *TLThumbnailURL(NSString *videoID) {
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/default.jpg", videoID]];
+}
 
 static int audioRank(NSString *name, BOOL original, BOOL standard) {
     NSString *label = [name lowercaseString] ?: @"";

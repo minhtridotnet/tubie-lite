@@ -13,11 +13,19 @@ The workflow runs on pushes to `main` and through manual dispatch. The macOS job
 
 With a configured Theos toolchain and the SDK in `$THEOS/sdks`, run `bash tools/dependencies.sh` followed by `make artifacts` and `python3 tools/verify.py` on Linux. The PNGs and plist are committed. To regenerate them, install `rsvg-convert` (Debian package `librsvg2-bin`) and run `python3 tools/assets.py`. Use `--icons-only` for the app and tab icons. Run `python3 tools/check.py` for the standalone source and resource checks.
 
+## Diagnostic logs
+
+Open **Library → Settings → Diagnostic Log** for the exact path. The current file is `Documents/TubieLite.log` inside the app's data directory. On iPhone OS 3.1.3 it normally appears at `/var/mobile/Applications/<app UUID>/Documents/TubieLite.log`. The UUID can change after reinstalling. The app keeps one previous file, `TubieLite.log.1`, and rotates at 256 KiB.
+
+After reproducing the issue, copy the current file and the backup if present using a device file manager or SSH. To find the current file over SSH on an older device, run `find /var/mobile/Applications -name TubieLite.log`. Include the time of the attempt and the video ID if known.
+
+Entries use UTC and include the app build, hardware model, OS version, ARM architecture, RAM, display size, playback setting, request timings, proxy responses, and player events. The log excludes device names and unique identifiers, search terms, visitor data, proxy secrets and signed media URLs.
+
 ## Playback and device checks
 
 Home, Subscriptions, Shorts, Search and Library appear as tabs on phones and in the sidebar on iPad. Tap Trending on Home. Library contains History, Watch Later and Settings. Shorts open in the standard video player.
 
-Open a result or a `tubie:watch/VIDEO_ID` or `tubie:short/VIDEO_ID` link and tap Play. Actions provides local Watch Later, channel subscriptions, playback statistics and Stop. Subscriptions store channels locally and load a channel when selected. If anonymous Home or Trending is empty, the app tries public topic feeds.
+Open a result or a `tubie:watch/VIDEO_ID` or `tubie:short/VIDEO_ID` link. The spinner on the thumbnail indicates stream resolution. Tap Play when it appears. Actions provides local Watch Later, channel subscriptions, playback statistics and Stop. Subscriptions store channels locally and load a channel when selected. Anonymous Home uses public topic feeds. Trending tries a public live feed if its first request returns no results.
 
 Playback requires a direct 360p H.264/AAC MP4 (itag 18) or a compatible 144p–360p MPEG-TS HLS rendition. Encrypted, adaptive-only MP4 and fragmented MP4 streams are excluded. The experimental Force HLS switch skips progressive MP4. The server determines which streams are available. Stats for Nerds shows the last session after fullscreen playback ends on 3.1.3.
 

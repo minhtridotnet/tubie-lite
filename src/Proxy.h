@@ -2,8 +2,8 @@
 
 @interface TLProxy : NSObject {
     int listener, workers;
-    BOOL stopped;
-    NSString *prefix;
+    BOOL stopped, failed;
+    NSString *prefix, *route;
     TLStream *stream;
     NSMutableDictionary *segments;
     NSUInteger requests;
@@ -12,4 +12,5 @@
 - (NSURL *)start:(TLStream *)source;
 - (void)stop;
 - (NSString *)statistics;
+- (BOOL)failed;
 @end
