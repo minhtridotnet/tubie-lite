@@ -6,14 +6,16 @@
     NSURL *url, *audio;
     NSString *client, *agent, *format, *variant, *duration;
     NSTimeInterval expires;
-    BOOL legacy, needsTrackProbe;
+    BOOL legacy, needsTrackProbe, backgroundAudio;
+    int audioFormat;
     NSArray *alternatives;
     TLPlaylist *videoList, *audioList;
 }
 @property(nonatomic,retain) NSURL *url, *audio;
 @property(nonatomic,copy) NSString *client, *agent, *format, *variant, *duration;
 @property(nonatomic,assign) NSTimeInterval expires;
-@property(nonatomic,assign) BOOL legacy, needsTrackProbe;
+@property(nonatomic,assign) BOOL legacy, needsTrackProbe, backgroundAudio;
+@property(nonatomic,assign) int audioFormat;
 @property(nonatomic,retain) NSArray *alternatives;
 @property(nonatomic,retain) TLPlaylist *videoList, *audioList;
 @end

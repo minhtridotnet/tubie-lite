@@ -5,7 +5,7 @@
 
 @implementation TLStream
 @synthesize url, audio, client, agent, format, variant, duration, expires;
-@synthesize legacy, needsTrackProbe;
+@synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat;
 @synthesize alternatives, videoList, audioList;
 - (void)dealloc {
     [url release];

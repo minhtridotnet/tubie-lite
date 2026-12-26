@@ -47,6 +47,7 @@ static BOOL sendText(int fd, NSString *text) {
 }
 
 - (NSURL *)start:(TLStream *)source {
+    if (!source) return nil;
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
         TLImportantLog(@"proxy socket failed errno=%d", errno);
@@ -64,26 +65,9 @@ static BOOL sendText(int fd, NSString *text) {
         close(listener);
         return nil;
     }
-    resolution = [[NSCondition alloc] init];
     playlistLock = [[NSLock alloc] init];
     route = [[NSString alloc] initWithFormat:@"/%08x%08x/", arc4random(), arc4random()];
     prefix = [[NSString alloc] initWithFormat:@"http://127.0.0.1:%u%@", ntohs(address.sin_port), route];
-    if (source && ![self publish:source]) {
-        close(listener);
-        return nil;
-    }
-    [NSThread detachNewThreadSelector:@selector(acceptRequests) toTarget:self withObject:nil];
-    NSString *file = mediaRoute ?: @"pending";
-    TLLog(@"proxy listening port=%u type=%@", ntohs(address.sin_port), file);
-    return [NSURL URLWithString:[prefix stringByAppendingString:file]];
-}
-
-- (BOOL)publish:(TLStream *)source {
-    [resolution lock];
-    if (!source || stopped || stream) {
-        [resolution unlock];
-        return NO;
-    }
     stream = [source retain];
     if (stream.variant) connections = [[TLConnectionPool alloc] init];
     if (stream.legacy && stream.audio) pairLock = [[NSLock alloc] init];
@@ -91,48 +75,32 @@ static BOOL sendText(int fd, NSString *text) {
     audioList = [stream.audioList retain];
     finitePair = pairLock && videoList.ended;
     refreshed = [NSDate timeIntervalSinceReferenceDate];
-    mediaRoute = stream.variant ? (stream.audio && !pairLock ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
-    [resolution broadcast];
-    [resolution unlock];
-    return YES;
+    [NSThread detachNewThreadSelector:@selector(acceptRequests) toTarget:self withObject:nil];
+    NSString *file = stream.variant ? (stream.audio && !pairLock ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
+    TLLog(@"proxy listening port=%u type=%@", ntohs(address.sin_port), file);
+    return [NSURL URLWithString:[prefix stringByAppendingString:file]];
 }
 
-- (void)redirectPending:(int)fd {
-    [resolution lock];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
-    while (!mediaRoute && !stopped && [resolution waitUntilDate:deadline]) {}
-    BOOL cancelled = stopped;
-    NSString *path = cancelled ? nil : mediaRoute;
-    [resolution unlock];
-    if (!path) {
-        if (!cancelled) [self fail:fd code:504];
-        return;
-    }
-    TLLog(@"proxy pending redirect type=%@", path);
-    sendText(fd, [NSString stringWithFormat:@"HTTP/1.1 302 Found\r\nLocation: %@%@\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", prefix, path]);
+- (NSURL *)audioURL {
+    if (!stream.audio || !stream.audioFormat) return nil;
+    return [NSURL URLWithString:[prefix stringByAppendingString:@"audio.m3u8"]];
 }
 
 - (void)clearConnections {
-    [resolution lock];
     [connections clear];
-    [resolution unlock];
 }
 
 - (void)stop {
-    [resolution lock];
     [connections close];
     @synchronized(self) {
         if (!stopped && prefix) shutdown(listener, SHUT_RDWR);
         stopped = YES;
     }
-    [resolution broadcast];
-    [resolution unlock];
 }
 
 - (void)dealloc {
     [stream release];
     [playlistLock release];
-    [resolution release];
     [videoList release];
     [audioList release];
     [pairLock release];
@@ -166,13 +134,10 @@ static BOOL sendText(int fd, NSString *text) {
         }
         [NSThread detachNewThreadSelector:@selector(serve:) toTarget:self withObject:[NSNumber numberWithInt:fd]];
     }
-    [resolution lock];
     @synchronized(self) {
         stopped = YES;
         close(listener);
     }
-    [resolution broadcast];
-    [resolution unlock];
     [pool drain];
 }
 
@@ -329,21 +294,18 @@ static int sendPair(void *context, const void *data, int count) {
         TLLog(@"proxy route mismatch");
         return [self fail:fd code:404];
     }
-    if ([key isEqualToString:@"pending"]) return [self redirectPending:fd];
-    [resolution lock];
-    BOOL available = stream != nil;
-    [resolution unlock];
-    if (!available) return [self fail:fd code:404];
     NSString *range = nil;
     for (NSString *line in lines)
         if ([[line lowercaseString] hasPrefix:@"range:"])
             range = [[line substringFromIndex:6] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     if (range && !TLValidRange(range)) return [self fail:fd code:416];
-    NSString *kind = [key hasSuffix:@".m3u8"] ? @"playlist" : [key hasSuffix:@".ts"] ? @"segment" : @"mp4";
+    BOOL packed = [key hasSuffix:@".aac"];
+    BOOL segment = packed || [key hasSuffix:@".ts"];
+    NSString *kind = [key hasSuffix:@".m3u8"] ? @"playlist" : segment ? @"segment" : @"mp4";
     if ([key isEqualToString:@"master.m3u8"]) kind = @"master playlist";
     else if ([key isEqualToString:@"video.m3u8"]) kind = @"video playlist";
     else if ([key isEqualToString:@"audio.m3u8"]) kind = @"audio playlist";
-    else if ([key hasSuffix:@".ts"]) kind = [key hasPrefix:@"a"] ? @"audio segment" : @"video segment";
+    else if (segment) kind = [key hasPrefix:@"a"] ? @"audio segment" : @"video segment";
     TLLog(@"proxy %@ %@ range=%@", method, kind, range ?: @"none");
     NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
     if ([key hasSuffix:@".m3u8"] && stream.variant) {
@@ -352,7 +314,7 @@ static int sendPair(void *context, const void *data, int count) {
             NSString *text = [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@audio.m3u8\"\n%@\n%@video.m3u8\n", prefix, stream.variant, prefix];
             body = [text dataUsingEncoding:NSUTF8StringEncoding];
         } else if ([key isEqualToString:@"video.m3u8"]) body = [self playlistBody:NO];
-        else if ([key isEqualToString:@"audio.m3u8"] && stream.audio && !pairLock) body = [self playlistBody:YES];
+        else if ([key isEqualToString:@"audio.m3u8"] && stream.audio && (!pairLock || stream.audioFormat)) body = [self playlistBody:YES];
         else return [self fail:fd code:404];
         if (!body) return [self fail:fd code:502];
         long long offset, length;
@@ -367,17 +329,19 @@ static int sendPair(void *context, const void *data, int count) {
     }
     NSURL *url = nil;
     if (!stream.variant && [key isEqualToString:@"video.mp4"]) url = stream.url;
-    else if (stream.variant && [key hasSuffix:@".ts"]) {
+    else if (stream.variant && segment) {
         BOOL audio = [key hasPrefix:@"a"];
-        NSString *number = [key substringFromIndex:pairLock ? 0 : 1];
+        BOOL paired = pairLock && !audio;
+        if (packed != (audio && stream.audioFormat == TLPairPackedAAC)) return [self fail:fd code:404];
+        NSString *number = [key substringFromIndex:paired ? 0 : 1];
         long long sequence = [number longLongValue];
-        NSString *expected = [NSString stringWithFormat:@"%@%lld.ts", pairLock ? @"" : audio ? @"a" : @"v", sequence];
+        NSString *expected = [NSString stringWithFormat:@"%@%lld.%@", paired ? @"" : audio ? @"a" : @"v", sequence, packed ? @"aac" : @"ts"];
         if (![key isEqualToString:expected]) return [self fail:fd code:404];
         [playlistLock lock];
         url = [(audio ? audioList : videoList) URLForSequence:sequence];
         NSArray *pair = nil;
         BOOL discontinuity = [videoList discontinuityAt:sequence];
-        if (pairLock && url) {
+        if (paired && url) {
             long long sound = videoList.ended ? audioList.sequence + (sequence-videoList.sequence) : sequence;
             NSURL *track = [audioList URLForSequence:sound];
             if (track) pair = [NSArray arrayWithObjects:url, track, nil];
@@ -385,7 +349,7 @@ static int sendPair(void *context, const void *data, int count) {
                 @synchronized(self) { requestedLastSegment = YES; }
         }
         [playlistLock unlock];
-        if (pairLock) {
+        if (paired) {
             if (!pair) return [self fail:fd code:404];
             return [self servePair:pair fd:fd head:head range:range sequence:sequence discontinuity:discontinuity];
         }
@@ -414,7 +378,7 @@ static int sendPair(void *context, const void *data, int count) {
                    [NSString stringWithFormat:@"%lld", remaining], @"content-length", nil];
     }
     NSString *status = code == 206 ? @"206 Partial Content" : code == 416 ? @"416 Range Not Satisfiable" : @"200 OK";
-    NSMutableString *response = [NSMutableString stringWithFormat:@"HTTP/1.1 %@\r\nConnection: close\r\nContent-Type: %@\r\nAccept-Ranges: bytes\r\n", status, stream.variant ? @"video/MP2T" : @"video/mp4"];
+    NSMutableString *response = [NSMutableString stringWithFormat:@"HTTP/1.1 %@\r\nConnection: close\r\nContent-Type: %@\r\nAccept-Ranges: bytes\r\n", status, packed ? @"audio/aac" : stream.variant ? @"video/MP2T" : @"video/mp4"];
     for (NSString *field in [NSArray arrayWithObjects:@"content-length", @"content-range", nil]) {
         NSString *value = [headers objectForKey:field];
         if (value) [response appendFormat:@"%@: %@\r\n", field, value];

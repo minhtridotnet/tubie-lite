@@ -23,9 +23,6 @@ enum {
 - (NSString *)statistics;
 - (void)markReady;
 - (void)toggleFullscreen;
-- (void)showLoading;
-- (void)hideLoading;
-- (void)updatePausedProgress;
 @end
 
 typedef enum { PlayIcon, PauseIcon, ExpandIcon, CollapseIcon } ControlIcon;
@@ -86,6 +83,15 @@ static BOOL activateAudio(void) {
     return activated == 0;
 }
 
+BOOL TLBackgroundSupported(void) {
+    UIDevice *device = [UIDevice currentDevice];
+    return [device respondsToSelector:@selector(isMultitaskingSupported)] && [device isMultitaskingSupported];
+}
+
+BOOL TLBackgroundEnabled(void) {
+    return TLBackgroundSupported() && [[NSUserDefaults standardUserDefaults] boolForKey:@"BackgroundPlayback"];
+}
+
 @implementation TLPlayer
 - (UIButton *)button:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -133,8 +139,12 @@ static BOOL activateAudio(void) {
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(finished:) name:MPMoviePlayerPlaybackDidFinishNotification object:movie];
     inlinePlayer = [movie respondsToSelector:@selector(view)];
-    TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client ?: @"pending", stream.format ?: @"pending", inlinePlayer);
+    TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
     if (inlinePlayer) {
+        wantsPlayback = YES;
+        customFullscreen = [[NSUserDefaults standardUserDefaults] boolForKey:@"CustomFullscreen"];
+        if (TLBackgroundSupported() && [movie respondsToSelector:@selector(setUseApplicationAudioSession:)])
+            movie.useApplicationAudioSession = YES;
         movie.controlStyle = MPMovieControlStyleNone;
         movie.view.frame = self.bounds;
         movie.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -170,129 +180,17 @@ static BOOL activateAudio(void) {
         [controls addSubview:timeLabel];
         [center addObserver:self selector:@selector(stateChanged:) name:MPMoviePlayerPlaybackStateDidChangeNotification object:movie];
         [center addObserver:self selector:@selector(loadChanged:) name:MPMoviePlayerLoadStateDidChangeNotification object:movie];
-        if (UI_USER_INTERFACE_IDIOM() != UIUserInterfaceIdiomPad) {
+        if (!customFullscreen) {
             [center addObserver:self selector:@selector(enteredFullscreen:) name:MPMoviePlayerWillEnterFullscreenNotification object:movie];
             [center addObserver:self selector:@selector(exitedFullscreen:) name:MPMoviePlayerDidExitFullscreenNotification object:movie];
         }
         [self setNeedsLayout];
         [self showControls];
-        if (!source || [[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
     } else {
         [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
     [movie play];
-    if ((fullscreen || [self usingSystemFullscreen]) && !ready) [self showLoading];
-    return YES;
-}
-
-- (UIView *)fullscreenHost {
-    UIApplication *application = [UIApplication sharedApplication];
-    UIWindow *window = [application keyWindow];
-    for (UIWindow *candidate in application.windows) {
-        if (!candidate.hidden && candidate.windowLevel < UIWindowLevelAlert &&
-            candidate.windowLevel >= window.windowLevel) window = candidate;
-    }
-    if ([window respondsToSelector:@selector(rootViewController)] && window.rootViewController)
-        return window.rootViewController.view;
-    return window;
-}
-
-- (void)loadingTick:(NSTimer *)sender {
-    UIView *root = [self fullscreenHost];
-    if (!root || !loadingView) return;
-    if (loadingView.superview != root) [root addSubview:loadingView];
-    if ([root.subviews lastObject] != loadingView) [root bringSubviewToFront:loadingView];
-    loadingView.frame = root.bounds;
-    loadingImage.frame = loadingView.bounds;
-    CGFloat width = root.bounds.size.width, height = root.bounds.size.height;
-    UIImage *image = [delegate loadingThumbnail];
-    if (loadingImage.image != image) loadingImage.image = image;
-    NSString *title = [delegate loadingTitle];
-    if (![loadingLabel.text isEqualToString:title]) loadingLabel.text = title;
-    CGFloat center = floor(height/2);
-    loadingLabel.frame = CGRectMake(20, center-88, MAX(0, width-40), 64);
-    activity.center = CGPointMake(width/2, center);
-    cancelButton.frame = CGRectMake((width-100)/2, center+36, 100, 42);
-}
-
-- (void)cancelLoading {
-    id<TLPlayerDelegate> target = delegate;
-    [self stop];
-    [target playbackEnded:TLDismissed];
-}
-
-- (void)showLoadingForDelegate:(id<TLPlayerDelegate>)target {
-    delegate = target;
-    ready = NO;
-    [self showLoading];
-}
-
-- (void)showLoading {
-    if (loadingView || ready) return;
-    loadingView = [[UIView alloc] initWithFrame:CGRectZero];
-    loadingView.backgroundColor = [UIColor blackColor];
-    loadingView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    loadingImage = [[[UIImageView alloc] initWithFrame:loadingView.bounds] autorelease];
-    loadingImage.contentMode = UIViewContentModeScaleAspectFill;
-    loadingImage.clipsToBounds = YES;
-    loadingImage.alpha = 0.35;
-    loadingImage.autoresizingMask = loadingView.autoresizingMask;
-    [loadingView addSubview:loadingImage];
-    loadingLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
-    loadingLabel.font = [UIFont boldSystemFontOfSize:17];
-    loadingLabel.numberOfLines = 3;
-    loadingLabel.textAlignment = UITextAlignmentCenter;
-    loadingLabel.textColor = [UIColor whiteColor];
-    loadingLabel.backgroundColor = [UIColor clearColor];
-    [loadingView addSubview:loadingLabel];
-    activity = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
-    activity.backgroundColor = [UIColor clearColor];
-    activity.opaque = NO;
-    [loadingView addSubview:activity];
-    [activity startAnimating];
-    cancelButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    [cancelButton setTitle:@"Cancel" forState:UIControlStateNormal];
-    [cancelButton addTarget:self action:@selector(cancelLoading) forControlEvents:UIControlEventTouchUpInside];
-    [loadingView addSubview:cancelButton];
-    loadingTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(loadingTick:) userInfo:nil repeats:YES];
-    [self loadingTick:nil];
-}
-
-- (void)hideLoading {
-    [loadingTimer invalidate];
-    loadingTimer = nil;
-    [loadingView removeFromSuperview];
-    [loadingView release];
-    loadingView = nil;
-    loadingImage = nil;
-    loadingLabel = nil;
-    activity = nil;
-    cancelButton = nil;
-}
-
-- (void)updatePausedProgress {
-    BOOL paused = inlinePlayer && [self usingSystemFullscreen] && movie.playbackState == MPMoviePlaybackStatePaused;
-    if (!paused || !slider.enabled || !ready) {
-        [pausedProgress removeFromSuperview];
-        [pausedProgress release];
-        pausedProgress = nil;
-        return;
-    }
-    UIView *root = [self fullscreenHost];
-    if (!pausedProgress) {
-        pausedProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-        pausedProgress.userInteractionEnabled = NO;
-        pausedProgress.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-    }
-    if (pausedProgress.superview != root) [root addSubview:pausedProgress];
-    if ([root.subviews lastObject] != pausedProgress) [root bringSubviewToFront:pausedProgress];
-    pausedProgress.frame = CGRectMake(16, root.bounds.size.height-15, MAX(0, root.bounds.size.width-32), 10);
-    pausedProgress.progress = slider.value;
-}
-
-- (BOOL)publish:(TLStream *)source {
-    if (!movie || stream || ![proxy publish:source]) return NO;
-    stream = [source retain];
     return YES;
 }
 
@@ -303,9 +201,8 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)markReady {
-    if (ready || !movie || !stream) return;
+    if (ready || !movie || suspended) return;
     ready = YES;
-    [self hideLoading];
     TLImportantLog(@"player ready elapsed=%ldms", TLMillisSince(started));
     [delegate playbackReady];
 }
@@ -321,11 +218,10 @@ static NSError *playbackError(NSNotification *note) {
     MPMovieLoadState state = movie.loadState;
     TLLog(@"player load state=%lu", (unsigned long)state);
     if (state & (MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK)) [self markReady];
-    if (movie.playbackState == MPMoviePlaybackStatePaused) [self update];
 }
 
 - (void)finished:(NSNotification *)note {
-    if (note.object != movie) return;
+    if (note.object != movie || suspended) return;
     NSNumber *reason = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
     NSError *failure = playbackError(note);
     BOOL explicitError = failure || [[note userInfo] objectForKey:@"error"] != nil;
@@ -334,7 +230,6 @@ static NSError *playbackError(NSNotification *note) {
     // Older fullscreen players omit the reason. An unrequested final VOD segment
     // distinguishes an early exit from a natural end even after successful preload.
     if (!reason && outcome == TLCompleted && [proxy endedEarly]) outcome = TLDismissed;
-    if (!stream && !reason && !explicitError && ![proxy failed]) outcome = TLDismissed;
     TLImportantLog(@"player finished reason=%d outcome=%@ domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
           reason ? [reason intValue] : -1, outcome == TLCompleted ? @"completed" : outcome == TLDismissed ? @"dismissed" : @"error",
           [failure domain] ?: @"none", (long)[failure code],
@@ -345,15 +240,31 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)stateChanged:(NSNotification *)note {
+    if (!movie || suspended || (note && note.object != movie)) return;
     TLLog(@"player state=%ld", (long)movie.playbackState);
     BOOL playing = movie.playbackState == MPMoviePlaybackStatePlaying;
-    if (playing) [self markReady];
+    if (playing) {
+        wantsPlayback = YES;
+        [self markReady];
+    } else if (movie.playbackState == MPMoviePlaybackStatePaused && note) wantsPlayback = NO;
+    [delegate playbackStateChanged];
     [playButton setImage:controlImage(playing ? PauseIcon : PlayIcon) forState:UIControlStateNormal];
     [timer invalidate];
     timer = nil;
-    if (playing) timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+    if (playing && self.window) timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     [self update];
     [self showControls];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (!movie || !inlinePlayer || suspended || fullscreen) return;
+    if (!self.window) {
+        [timer invalidate];
+        timer = nil;
+    } else if (movie.playbackState == MPMoviePlaybackStatePlaying && !timer) {
+        [self stateChanged:nil];
+    }
 }
 
 - (void)tick:(NSTimer *)source {
@@ -367,12 +278,14 @@ static NSError *playbackError(NSNotification *note) {
     if (!seeking) slider.value = slider.enabled && isfinite(position) ? position/duration : 0;
     timeLabel.text = [NSString stringWithFormat:@"%@ / %@", clockText(position), slider.enabled ? clockText(duration) : @"Live"];
     if (stats) stats.text = [self statistics];
-    [self updatePausedProgress];
 }
 
 - (void)togglePlay {
-    if (movie.playbackState == MPMoviePlaybackStatePlaying) [movie pause];
+    if (!movie || suspended) return;
+    wantsPlayback = !wantsPlayback;
+    if (!wantsPlayback) [movie pause];
     else [movie play];
+    [delegate playbackStateChanged];
 }
 
 - (void)skip:(UIButton *)button {
@@ -399,7 +312,7 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)showControls {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideControls) object:nil];
-    if ([self usingSystemFullscreen]) return;
+    if ([self usingSystemFullscreen] || suspended) return;
     controls.hidden = NO;
     if (movie.playbackState == MPMoviePlaybackStatePlaying)
         [self performSelector:@selector(hideControls) withObject:nil afterDelay:3];
@@ -421,32 +334,20 @@ static NSError *playbackError(NSNotification *note) {
     controls.hidden = YES;
     stats.hidden = YES;
     movie.controlStyle = MPMovieControlStyleFullscreen;
-    if ([UIViewController respondsToSelector:@selector(attemptRotationToDeviceOrientation)])
-        [UIViewController attemptRotationToDeviceOrientation];
-    if (!ready) [self showLoading];
-    [self updatePausedProgress];
     TLImportantLog(@"player native fullscreen entered");
 }
 
 - (void)exitedFullscreen:(NSNotification *)note {
-    [self hideLoading];
     fullscreen = NO;
-    [self updatePausedProgress];
     movie.controlStyle = MPMovieControlStyleNone;
     tap.hidden = NO;
     stats.hidden = NO;
     [self showControls];
     TLImportantLog(@"player native fullscreen exited");
-    [delegate restoreStatusBar];
-    if (!stream) {
-        id<TLPlayerDelegate> target = delegate;
-        [self stop];
-        [target playbackEnded:TLDismissed];
-    }
 }
 
 - (void)toggleFullscreen {
-    if (UI_USER_INTERFACE_IDIOM() != UIUserInterfaceIdiomPad) {
+    if (!fullscreen && !customFullscreen) {
         [self enteredFullscreen:nil];
         [movie setFullscreen:YES animated:YES];
         return;
@@ -454,14 +355,11 @@ static NSError *playbackError(NSNotification *note) {
     if (!fullscreen) {
         home = self.superview;
         smallFrame = self.frame;
-        UIView *root = nil;
-        if ([self.window respondsToSelector:@selector(rootViewController)]) root = self.window.rootViewController.view;
-        if (!root) root = self.window;
+        UIView *root = [delegate playerHost];
         self.frame = root.bounds;
         [root addSubview:self];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     } else {
-        [self hideLoading];
         [home addSubview:self];
         self.frame = smallFrame;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -498,33 +396,131 @@ static NSError *playbackError(NSNotification *note) {
     }
 }
 
+- (BOOL)statsVisible {
+    return stats != nil;
+}
+
+- (BOOL)playing {
+    return wantsPlayback;
+}
+
+- (void)refreshInlineFrame:(CGRect)frame {
+    if (home) smallFrame = frame;
+    else self.frame = frame;
+}
+
+- (void)collapse {
+    if (fullscreen && home) [self toggleFullscreen];
+    else if (fullscreen && inlinePlayer) [movie setFullscreen:NO animated:NO];
+}
+
+- (void)willResignActive {
+    if (!movie || !inlinePlayer || suspended) return;
+    resumeInBackground = wantsPlayback && ready && TLBackgroundEnabled();
+    position = movie.currentPlaybackTime;
+    wasFullscreen = fullscreen;
+}
+
+- (void)enterBackground {
+    if (!movie || !inlinePlayer || suspended) return;
+    suspended = YES;
+    [timer invalidate];
+    timer = nil;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    NSURL *url = resumeInBackground ? [proxy audioURL] : nil;
+    if (!url || !audioActive) {
+        wantsPlayback = NO;
+        [movie pause];
+        TLImportantLog(@"background paused separateAudio=%d", url != nil);
+        return;
+    }
+    // iOS can send a pause between willResignActive and didEnterBackground.
+    wantsPlayback = resumeInBackground;
+    [self collapse];
+    [movie stop];
+    // The audio controller must start at the saved offset, even on a fast local response.
+    audioMovie = [[MPMoviePlayerController alloc] initWithContentURL:url];
+    if (!audioMovie) {
+        wantsPlayback = NO;
+        return;
+    }
+    if ([audioMovie respondsToSelector:@selector(setUseApplicationAudioSession:)])
+        audioMovie.useApplicationAudioSession = YES;
+    audioMovie.shouldAutoplay = NO;
+    audioMovie.movieSourceType = MPMovieSourceTypeStreaming;
+    if (stream.videoList.ended && isfinite(position) && position > 0)
+        audioMovie.initialPlaybackTime = position;
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(audioFinished:)
+        name:MPMoviePlayerPlaybackDidFinishNotification object:audioMovie];
+    TLImportantLog(@"background audio format=%d position=%.2f", stream.audioFormat, position);
+    [audioMovie play];
+}
+
+- (void)audioFinished:(NSNotification *)note {
+    if (note.object != audioMovie) return;
+    NSNumber *code = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
+    NSInteger reason = code ? [code integerValue] : -1;
+    TLImportantLog(@"background audio finished reason=%ld", (long)reason);
+    if (reason == 0 && !playbackError(note)) {
+        id<TLPlayerDelegate> target = delegate;
+        [self stop];
+        [target playbackEnded:TLCompleted];
+        return;
+    }
+    wantsPlayback = NO;
+}
+
+- (void)becomeActive {
+    if (!suspended) return;
+    BOOL resume = wantsPlayback;
+    if (audioMovie) {
+        double current = audioMovie.currentPlaybackTime;
+        if (audioMovie.playbackState == MPMoviePlaybackStatePaused) resume = NO;
+        if (isfinite(current) && current > 0) position = current;
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:nil object:audioMovie];
+        [audioMovie stop];
+        [audioMovie release];
+        audioMovie = nil;
+        movie.initialPlaybackTime = stream.videoList.ended && isfinite(position) && position > 0 ? position : -1;
+        if (wasFullscreen && !fullscreen && resume) [self toggleFullscreen];
+    } else if (isfinite(position) && position >= 0 && movie.playbackState == MPMoviePlaybackStateStopped) {
+        movie.initialPlaybackTime = position;
+    }
+    suspended = resumeInBackground = wasFullscreen = NO;
+    wantsPlayback = resume;
+    if (resume) [movie play];
+    else [movie pause];
+    if (movie) [self stateChanged:nil];
+    TLImportantLog(@"foreground playback resume=%d position=%.2f", resume, position);
+}
+
 - (void)clearConnections {
     [proxy clearConnections];
 }
 
 - (void)stop {
-    BOOL restore = [self usingSystemFullscreen];
     if (movie) TLImportantLog(@"player stop ready=%d proxy=%@", ready, [proxy statistics]);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [timer invalidate];
     timer = nil;
-    [self hideLoading];
-    [proxy stop];
-    if (fullscreen && home) [self toggleFullscreen];
-    else if (fullscreen) [movie setFullscreen:NO animated:NO];
+    [self collapse];
     fullscreen = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [audioMovie stop];
+    [audioMovie release];
+    audioMovie = nil;
+    suspended = resumeInBackground = wasFullscreen = wantsPlayback = NO;
     [movie stop];
     [movie release];
     movie = nil;
-    [self updatePausedProgress];
     if (audioActive) {
         OSStatus result = AudioSessionSetActive(FALSE);
         TLImportantLog(@"audio deactivate=%ld", (long)result);
         audioActive = NO;
     }
-    if (proxy && stream && !lastStats) lastStats = [[self statistics] copy];
+    if (proxy && !lastStats) lastStats = [[self statistics] copy];
+    [proxy stop];
     [proxy release];
     proxy = nil;
     [stream release];
@@ -541,7 +537,6 @@ static NSError *playbackError(NSNotification *note) {
     slider = nil;
     timeLabel = nil;
     seeking = NO;
-    if (restore) [delegate restoreStatusBar];
     delegate = nil;
 }
 

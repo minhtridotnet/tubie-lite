@@ -401,7 +401,14 @@ int main(void) {
     assert([[[v URLForSequence:11] path] hasSuffix:@"v1.ts"] && [[[a URLForSequence:11] path] hasSuffix:@"a0.aac"]);
     TLPlaylist *wrong = parsePlaylist(@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2,\na.ts\n", base);
     assert(![wrong renderWithAudio:a prefix:@"" legacy:YES]);
-    assert([a storeIndex] && [[[a URLForSequence:11] path] hasSuffix:@"a0.aac"]);
+    assert([a renderAudioFormat:TLPairPackedAAC legacy:YES]);
+    NSString *audioBody = [[[NSString alloc] initWithData:a.body encoding:NSUTF8StringEncoding] autorelease];
+    assert([audioBody rangeOfString:@"a11.aac"].location != NSNotFound);
+    assert([[[a URLForSequence:11] path] hasSuffix:@"a0.aac"]);
+    TLPlaylist *tsAudio = parsePlaylist(live, base);
+    assert([tsAudio renderAudioFormat:TLPairTS legacy:NO]);
+    audioBody = [[[NSString alloc] initWithData:tsAudio.body encoding:NSUTF8StringEncoding] autorelease];
+    assert([audioBody rangeOfString:@"a50.ts"].location != NSNotFound);
     assert([parsePlaylist(live, base) renderWithAudio:parsePlaylist(live, base) prefix:@"" legacy:YES]);
     checkLongPlaylist(base);
     assert(TLValidRange(@"bytes=0-") && TLValidRange(@"bytes=-100") && TLValidRange(@"bytes=10-20"));

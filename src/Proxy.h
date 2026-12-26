@@ -10,8 +10,6 @@
     NSTimeInterval refreshed;
     TLStream *stream;
     NSLock *playlistLock;
-    NSCondition *resolution;
-    NSString *mediaRoute;
     TLPlaylist *videoList, *audioList;
     NSLock *pairLock;
     TLContinuity continuity;
@@ -20,7 +18,7 @@
     unsigned long long bytes;
 }
 - (NSURL *)start:(TLStream *)source;
-- (BOOL)publish:(TLStream *)source;
+- (NSURL *)audioURL;
 - (void)stop;
 - (void)clearConnections;
 - (NSString *)statistics;

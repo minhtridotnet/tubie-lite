@@ -71,7 +71,7 @@ static NSArray *destinations(void) {
     return [NSArray arrayWithObjects:@"Home", Channels, @"Shorts", @"Search", @"Library", nil];
 }
 
-@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UITextFieldDelegate, UIAlertViewDelegate> {
+@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate, UIAlertViewDelegate> {
     Page page;
     NSString *input, *token, *query;
     NSMutableDictionary *video;
@@ -83,7 +83,8 @@ static NSArray *destinations(void) {
     TLJob *request, *playback;
     TLPlayer *player;
     UIImageView *poster;
-    UITextField *search;
+    UISearchBar *search;
+    UIButton *backButton, *actionsButton;
     BOOL searchIncludesShorts;
     UIButton *play;
     TLStream *prepared;
@@ -94,24 +95,37 @@ static NSArray *destinations(void) {
     UIPopoverController *popover;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
     BOOL loop, replay;
-    BOOL pendingNative, retryDirect, showingRecent;
+    BOOL showingRecent, retried, hiddenPlayback;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
 - (id)initVideo:(NSDictionary *)item;
 - (BOOL)isVideo;
-- (BOOL)inNativeFullscreen;
-- (BOOL)opensFullscreen;
 - (void)resetLoop;
+- (void)resetPlayback;
+- (TLPlayer *)player;
+- (NSString *)videoTitle;
 @end
 
 @interface TLApp : NSObject <UIApplicationDelegate> {
     UIWindow *window;
     UINavigationController *navigation, *sidebar;
     UIViewController *container;
+    TLPage *activePage;
+    UIView *nowPlaying;
+    UIButton *pauseButton, *returnButton;
+    UIViewController *currentPanel;
+    CGFloat reservedHeight;
+    BOOL backgrounded;
 }
 - (void)open:(TLPage *)page;
 - (void)selectDestination:(NSUInteger)index;
-- (void)refreshLayout;
+- (void)activatePage:(TLPage *)page;
+- (void)endPage:(TLPage *)page;
+- (void)showPanel:(UIViewController *)panel;
+- (void)hidePanel:(UIViewController *)panel;
+- (void)refreshPlayback;
+- (BOOL)backgrounded;
+- (UIView *)playerHost;
 @end
 
 static TLApp *app(void) {
@@ -214,6 +228,7 @@ static UIImage *tabImage(NSString *title) {
     [request release];
     [playback cancel];
     [playback release];
+    [player stop];
     [player release];
     [popover release];
     [super dealloc];
@@ -360,8 +375,11 @@ static UIImage *tabImage(NSString *title) {
     } else if (page == Settings) {
         self.tableView.rowHeight = 52;
         NSMutableArray *rows = [NSMutableArray arrayWithObject:@"Start Automatically"];
-        if ([MPMoviePlayerController instancesRespondToSelector:@selector(view)])
+        if ([MPMoviePlayerController instancesRespondToSelector:@selector(view)]) {
             [rows addObject:@"Start in Fullscreen"];
+            [rows addObject:@"Fullscreen Player"];
+        }
+        if (TLBackgroundSupported()) [rows addObject:@"Background Playback"];
         [rows addObjectsFromArray:[NSArray arrayWithObjects:@"Show Shorts in Search", @"Skip Interval", @"Force HLS (144p\u2013360p)",
                                   @"Diagnostic Log", @"About", nil]];
         [self setItems:rows];
@@ -382,17 +400,8 @@ static UIImage *tabImage(NSString *title) {
             [NSArray arrayWithObjects:@"Device", [NSString stringWithFormat:@"%@ - iOS %@", hardwareModel(),
                                    [UIDevice currentDevice].systemVersion], nil], nil]];
     } else if (page == Search) {
-        search = [[[UITextField alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 24, 32)] autorelease];
-        search.borderStyle = UITextBorderStyleRoundedRect;
-        search.backgroundColor = [UIColor whiteColor];
-        search.textColor = [UIColor blackColor];
-        search.font = [UIFont systemFontOfSize:17];
-        search.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
-        search.clearButtonMode = UITextFieldViewModeWhileEditing;
-        search.returnKeyType = UIReturnKeySearch;
+        search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
         search.enablesReturnKeyAutomatically = NO;
-        search.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        [search addTarget:self action:@selector(searchChanged:) forControlEvents:UIControlEventEditingChanged];
         search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         search.text = query;
         search.delegate = self;
@@ -422,39 +431,31 @@ static UIImage *tabImage(NSString *title) {
     else if (page == Search && [query length]) [self load:TLSearch value:query];
 }
 
-- (BOOL)inNativeFullscreen {
-    return [player usingSystemFullscreen];
-}
-
 - (BOOL)isVideo {
     return page == Detail;
 }
 
-- (BOOL)needsFullscreen {
-    return ![MPMoviePlayerController instancesRespondToSelector:@selector(view)] || [defaults() boolForKey:@"StartFullscreen"];
+- (UIView *)playerHost {
+    return [app() playerHost];
 }
 
-- (BOOL)opensFullscreen {
-    return page == Detail && firstAppearance && [defaults() boolForKey:@"Autoplay"] && [self needsFullscreen];
+- (TLPlayer *)player {
+    return player;
+}
+
+- (NSString *)videoTitle {
+    return titleLabel.text ?: input;
 }
 
 - (void)resetLoop {
     loop = NO;
 }
 
-- (void)restoreStatusBar {
-    if (pad()) return;
-    UIApplication *application = [UIApplication sharedApplication];
-    [application setStatusBarHidden:NO animated:NO];
-    if ([UIViewController respondsToSelector:@selector(attemptRotationToDeviceOrientation)])
-        [UIViewController attemptRotationToDeviceOrientation];
-    [app() refreshLayout];
-    [app() performSelector:@selector(refreshLayout) withObject:nil afterDelay:0.35];
-}
-
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     visible = YES;
+    [self.navigationController setNavigationBarHidden:page == Detail animated:NO];
+    if (page != Menu) [app() showPanel:self];
     TLLog(@"screen appear page=%@", pageName(page));
     if (page == Local) [self setItems:library(input)];
     else if (page == Settings) [self.tableView reloadData];
@@ -463,6 +464,10 @@ static UIImage *tabImage(NSString *title) {
         [self load:TLSearch value:query];
     else if (page == Detail) {
         [self layoutDetail];
+        if (hiddenPlayback) {
+            hiddenPlayback = NO;
+            [self.tableView setContentOffset:CGPointZero animated:NO];
+        }
         if (!playback && !prepared && !starting && !unavailable && !replay) [self resolve];
     }
     [self loadIfNeeded];
@@ -473,6 +478,7 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (page != Menu) [app() showPanel:self];
     if (!firstAppearance) return;
     firstAppearance = NO;
     if (!starting && !unavailable && [defaults() boolForKey:@"Autoplay"]) [self start];
@@ -483,18 +489,24 @@ static UIImage *tabImage(NSString *title) {
     if ([player usingSystemFullscreen] && self.navigationController.topViewController == self &&
         (!self.tabBarController || self.tabBarController.selectedViewController == self.navigationController)) return;
     visible = NO;
+    [app() hidePanel:self];
     TLLog(@"screen leave page=%@", pageName(page));
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self cancelRequest];
     [search resignFirstResponder];
     [popover dismissPopoverAnimated:NO];
-    [self resetPlayback];
+    if (page == Detail && starting && TLBackgroundEnabled()) {
+        hiddenPlayback = YES;
+        [player collapse];
+    } else if (page == Detail) [self resetPlayback];
     [self clearImages];
 }
 
 - (void)viewDidUnload {
     [super viewDidUnload];
-    [player stop];
+    [app() hidePanel:self];
+    [self resetPlayback];
+    backButton = actionsButton = nil;
     [player release];
     player = nil;
     poster = nil;
@@ -536,7 +548,7 @@ static UIImage *tabImage(NSString *title) {
         items = nil;
         if ([self isViewLoaded]) [self.tableView reloadData];
     }
-    [super didReceiveMemoryWarning];
+    if (!starting) [super didReceiveMemoryWarning];
 }
 
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)orientation {
@@ -548,8 +560,7 @@ static UIImage *tabImage(NSString *title) {
     [self setItems:library(RecentSearches)];
 }
 
-- (void)searchChanged:(UITextField *)field {
-    NSString *text = field.text;
+- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [query release];
     query = nil;
@@ -569,18 +580,17 @@ static UIImage *tabImage(NSString *title) {
     [self load:TLSuggest value:search.text];
 }
 
-- (BOOL)textFieldShouldReturn:(UITextField *)bar {
+- (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [bar resignFirstResponder];
     NSString *term = [bar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (![term length]) return YES;
+    if (![term length]) return;
     showingRecent = NO;
     [query release];
     query = [term copy];
     bar.text = query;
     [defaults() setObject:TLRecentSearches(library(RecentSearches), query) forKey:RecentSearches];
     [self load:TLSearch value:query];
-    return YES;
 }
 
 - (void)buildDetail {
@@ -622,7 +632,14 @@ static UIImage *tabImage(NSString *title) {
     descriptionLabel.numberOfLines = 0;
     [header addSubview:descriptionLabel];
     self.tableView.tableHeaderView = header;
-    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithTitle:@"Actions" style:UIBarButtonItemStyleBordered target:self action:@selector(actions)] autorelease];
+    backButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    [backButton setTitle:@"Back" forState:UIControlStateNormal];
+    [backButton addTarget:self action:@selector(goBack) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:backButton];
+    actionsButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    [actionsButton setTitle:@"Actions" forState:UIControlStateNormal];
+    [actionsButton addTarget:self action:@selector(actions) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:actionsButton];
     [self layoutDetail];
     if (pad() && !playback && !prepared && !unavailable && !replay) [self resolve];
 }
@@ -631,10 +648,13 @@ static UIImage *tabImage(NSString *title) {
     UIView *header = self.tableView.tableHeaderView;
     CGFloat width = self.tableView.bounds.size.width;
     CGFloat height = MIN(width * 9/16, pad() ? 400 : 240);
-    if (player.superview == header) player.frame = CGRectMake(0, 0, width, height);
+    [player refreshInlineFrame:CGRectMake(0, 0, width, height)];
     poster.frame = CGRectMake(0, 0, width, height);
     play.center = CGPointMake(width/2, height/2);
     playSpinner.center = play.center;
+    backButton.frame = CGRectMake(8, height+4, 76, 34);
+    actionsButton.frame = CGRectMake(width-94, height+4, 86, 34);
+    height += 38;
     titleLabel.text = [video objectForKey:@"title"] ?: input;
     subtitleLabel.text = TLVideoSubtitle(video);
     descriptionLabel.text = [video objectForKey:@"description"];
@@ -654,36 +674,54 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)old {
     if (page == Detail) [self layoutDetail];
+    if (page != Menu) [app() refreshPlayback];
     if (page == Comments) [self.tableView reloadData];
     if (message && !message.hidden) [self showStatus:message.text loading:[spinner isAnimating] retry:!retryButton.hidden];
 }
 
+- (void)goBack {
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+- (BOOL)containsItemIn:(NSString *)key field:(NSString *)field {
+    NSString *value = [video objectForKey:field];
+    if (![value length]) return NO;
+    for (NSDictionary *item in library(key))
+        if ([[item objectForKey:field] isEqual:value]) return YES;
+    return NO;
+}
+
 - (void)actions {
-    NSString *loopTitle = loop ? @"Disable Loop" : @"Enable Loop";
+    NSArray *titles = [NSArray arrayWithObjects:
+        [self containsItemIn:Later field:@"id"] ? @"Watch Later ?" : @"Watch Later",
+        [self containsItemIn:Channels field:@"channel"] ? @"Subscribe ?" : @"Subscribe",
+        [player statsVisible] ? @"Stats for Nerds ?" : @"Stats for Nerds",
+        loop ? @"Loop ?" : @"Loop", nil];
     if (pad()) {
         if (!popover) {
             UIViewController *content = [[[UIViewController alloc] init] autorelease];
             content.view.backgroundColor = [UIColor whiteColor];
-            NSArray *titles = [NSArray arrayWithObjects:@"Toggle Watch Later", @"Toggle Subscription", @"Stats for Nerds", @"Stop", loopTitle, nil];
             for (NSUInteger i = 0; i < [titles count]; i++) {
                 UIButton *button = [UIButton buttonWithType:UIButtonTypeRoundedRect];
                 button.tag = i;
                 button.frame = CGRectMake(10, 10 + i*46, 220, 40);
-                [button setTitle:[titles objectAtIndex:i] forState:UIControlStateNormal];
                 [button addTarget:self action:@selector(popoverAction:) forControlEvents:UIControlEventTouchUpInside];
                 [content.view addSubview:button];
             }
             popover = [[UIPopoverController alloc] initWithContentViewController:content];
-            popover.popoverContentSize = CGSizeMake(240, 246);
+            popover.popoverContentSize = CGSizeMake(240, 200);
         }
-        for (UIView *child in popover.contentViewController.view.subviews)
-            if (child.tag == 4 && [child isKindOfClass:[UIButton class]])
-                [(UIButton *)child setTitle:loopTitle forState:UIControlStateNormal];
-        [popover presentPopoverFromBarButtonItem:self.navigationItem.rightBarButtonItem permittedArrowDirections:UIPopoverArrowDirectionAny animated:YES];
+        for (UIButton *button in popover.contentViewController.view.subviews)
+            if ([button isKindOfClass:[UIButton class]])
+                [button setTitle:[titles objectAtIndex:button.tag] forState:UIControlStateNormal];
+        [popover presentPopoverFromRect:actionsButton.bounds inView:actionsButton
+               permittedArrowDirections:UIPopoverArrowDirectionAny animated:YES];
         return;
     }
-    UIActionSheet *menu = [[[UIActionSheet alloc] initWithTitle:nil delegate:(id)self cancelButtonTitle:@"Cancel" destructiveButtonTitle:nil
-                                               otherButtonTitles:@"Toggle Watch Later", @"Toggle Subscription", @"Stats for Nerds", @"Stop", loopTitle, nil] autorelease];
+    UIActionSheet *menu = [[[UIActionSheet alloc] initWithTitle:nil delegate:(id)self cancelButtonTitle:nil
+        destructiveButtonTitle:nil otherButtonTitles:nil] autorelease];
+    for (NSString *title in titles) [menu addButtonWithTitle:title];
+    menu.cancelButtonIndex = [menu addButtonWithTitle:@"Cancel"];
     [menu showFromTabBar:self.tabBarController.tabBar];
 }
 
@@ -698,13 +736,13 @@ static UIImage *tabImage(NSString *title) {
         if ([[video objectForKey:@"channel"] length]) save(Channels, video, YES);
         else alert(@"Channel information is unavailable.");
     } else if (index == 2) [player showStats];
-    else if (index == 3) [self resetPlayback];
-    else if (index == 4) loop = !loop;
+    else if (index == 3) loop = !loop;
 }
 
 - (void)resetPlayback {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(restartLoop) object:nil];
-    pendingNative = retryDirect = NO;
+    [app() endPage:self];
+    hiddenPlayback = NO;
     [playback cancel];
     [playback release];
     playback = nil;
@@ -719,22 +757,13 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)start {
     if (starting) return;
+    [app() activatePage:self];
     replay = NO;
     retry = NO;
-    retryDirect = NO;
+    retried = NO;
     if (!prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
         playWhenReady = YES;
         [self resolve];
-        if ([self needsFullscreen]) {
-            if (pad()) {
-                [player showLoadingForDelegate:self];
-            } else {
-                play.hidden = poster.hidden = YES;
-                [playSpinner stopAnimating];
-                pendingNative = starting = YES;
-                if (![player start:nil video:input delegate:self]) [self playbackEnded:TLPlaybackError];
-            }
-        }
     } else [self startPrepared];
 }
 
@@ -760,37 +789,21 @@ static UIImage *tabImage(NSString *title) {
     if (!started) [self playbackEnded:TLPlaybackError];
 }
 
-- (UIImage *)loadingThumbnail {
-    return poster.image ?: placeholder();
-}
-
-- (NSString *)loadingTitle {
-    return [video objectForKey:@"title"] ?: @"Loading video";
+- (void)playbackStateChanged {
+    [app() refreshPlayback];
 }
 
 - (void)playbackReady {
     [playSpinner stopAnimating];
-    pendingNative = NO;
     save(History, video, NO);
 }
 
 - (void)restartLoop {
-    if (loop && replay && visible) [self start];
+    if (loop && replay && visible && ![app() backgrounded]) [self start];
 }
 
 - (void)playbackEnded:(TLPlaybackOutcome)outcome {
     BOOL error = outcome == TLPlaybackError;
-    if (outcome == TLDismissed && (playWhenReady || pendingNative)) {
-        [self resetPlayback];
-        return;
-    }
-    if (pendingNative) {
-        pendingNative = starting = NO;
-        retryDirect = YES;
-        TLImportantLog(@"pending player ended, retrying resolved URL");
-        if (prepared) [self startPrepared];
-        return;
-    }
     replay = outcome == TLCompleted;
     starting = NO;
     [playSpinner stopAnimating];
@@ -798,10 +811,11 @@ static UIImage *tabImage(NSString *title) {
     if (!poster.image) poster.image = placeholder();
     play.hidden = NO;
     [play setTitle:replay ? @"Replay" : @"Play" forState:UIControlStateNormal];
-    if (replay && loop) {
+    if (replay && loop && visible && ![app() backgrounded]) {
         [self performSelector:@selector(restartLoop) withObject:nil afterDelay:0];
-    } else if (error && !retryDirect && ([prepared.alternatives count] || (!retry && ![defaults() boolForKey:@"ForceHLS"]))) {
-        retry = YES;
+    } else if (error && !retried && visible && ![app() backgrounded] &&
+               ([prepared.alternatives count] || (!retry && ![defaults() boolForKey:@"ForceHLS"]))) {
+        retried = retry = YES;
         playWhenReady = YES;
         TLImportantLog(@"player retrying with HLS");
         [self resolve];
@@ -810,8 +824,9 @@ static UIImage *tabImage(NSString *title) {
         [prepared release];
         prepared = nil;
         [play setTitle:@"Retry" forState:UIControlStateNormal];
-        playbackAlert(@"The video could not be loaded. Please try again.");
+        if (visible && ![app() backgrounded]) playbackAlert(@"The video could not be loaded. Please try again.");
     }
+    if (!playWhenReady) [app() endPage:self];
 }
 
 - (void)job:(TLJob *)job finished:(id)result {
@@ -849,15 +864,9 @@ static UIImage *tabImage(NSString *title) {
                 [self layoutDetail];
             }
         }
-        if (prepared && pendingNative) {
-            playWhenReady = NO;
-            if (![player publish:prepared]) {
-                [player stop];
-                [self playbackEnded:TLPlaybackError];
-            }
-        } else if (prepared && playWhenReady) [self startPrepared];
+        if (prepared && playWhenReady && visible && ![app() backgrounded]) [self startPrepared];
         else {
-            if (pendingNative || playWhenReady) [self resetPlayback];
+            if (playWhenReady) [self resetPlayback];
             [playSpinner stopAnimating];
             play.hidden = NO;
             [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
@@ -867,7 +876,7 @@ static UIImage *tabImage(NSString *title) {
                 NSString *reason = failure ?
                     [NSString stringWithFormat:@"Unable to play this video (%s).", TLPairResult(failure)] :
                     @"No compatible video with sound is available. Please try again.";
-                playbackAlert(reason);
+                if (visible && ![app() backgrounded]) playbackAlert(reason);
                 playWhenReady = NO;
             }
         }
@@ -894,6 +903,7 @@ static UIImage *tabImage(NSString *title) {
         [token release];
         token = [[result objectForKey:@"comments"] copy];
         [self layoutDetail];
+        [app() refreshPlayback];
         [self showPage:[result objectForKey:@"related"] forward:NO];
     } else {
         if (action == TLFeed || action == TLSearch || action == TLShorts) [self showPage:result forward:NO];
@@ -1025,6 +1035,15 @@ static UIImage *tabImage(NSString *title) {
         if (page == Interval) {
             if ([item intValue] == [defaults() integerForKey:@"SkipInterval"])
                 cell.accessoryType = UITableViewCellAccessoryCheckmark;
+        } else if (page == Settings && [item isEqualToString:@"Fullscreen Player"]) {
+            UISegmentedControl *mode = [[[UISegmentedControl alloc] initWithItems:
+                [NSArray arrayWithObjects:@"System", @"Custom", nil]] autorelease];
+            mode.frame = CGRectMake(0, 0, 144, 32);
+            mode.selectedSegmentIndex = [defaults() boolForKey:@"CustomFullscreen"] ? 1 : 0;
+            [mode addTarget:self action:@selector(changeFullscreen:) forControlEvents:UIControlEventValueChanged];
+            cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.accessoryView = mode;
         } else if (page == Settings && ([item isEqualToString:@"About"] || [item isEqualToString:@"Diagnostic Log"] ||
                                           [item isEqualToString:@"Skip Interval"])) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1055,12 +1074,19 @@ static UIImage *tabImage(NSString *title) {
 - (NSString *)settingKey:(NSString *)item {
     if ([item isEqualToString:@"Start Automatically"]) return @"Autoplay";
     if ([item isEqualToString:@"Start in Fullscreen"]) return @"StartFullscreen";
+    if ([item isEqualToString:@"Background Playback"]) return @"BackgroundPlayback";
     if ([item isEqualToString:@"Show Shorts in Search"]) return @"ShowShortsInSearch";
     return @"ForceHLS";
 }
 
+- (void)changeFullscreen:(UISegmentedControl *)mode {
+    [defaults() setBool:mode.selectedSegmentIndex == 1 forKey:@"CustomFullscreen"];
+}
+
 - (void)change:(UISwitch *)toggle {
-    [defaults() setBool:toggle.on forKey:[self settingKey:[items objectAtIndex:toggle.tag]]];
+    NSString *key = [self settingKey:[items objectAtIndex:toggle.tag]];
+    [defaults() setBool:toggle.on forKey:key];
+    if ([key isEqualToString:@"BackgroundPlayback"]) [app() refreshPlayback];
 }
 
 - (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)index {
@@ -1116,7 +1142,7 @@ static UIImage *tabImage(NSString *title) {
         [app() open:[[[TLPage alloc] initWithPage:kind title:item value:item] autorelease]];
     } else if (page == Search && [item isKindOfClass:[NSString class]]) {
         search.text = item;
-        [self textFieldShouldReturn:search];
+        [self searchBarSearchButtonClicked:search];
     } else if ([input isEqualToString:Channels]) {
         [app() open:[[[TLPage alloc] initWithPage:Browse title:[item objectForKey:@"author"] value:[item objectForKey:@"channel"]] autorelease]];
     } else if ([item isKindOfClass:[NSDictionary class]]) {
@@ -1159,33 +1185,145 @@ static UIImage *tabImage(NSString *title) {
     UINavigationController *stack = navigation;
     if (!pad()) stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
     if ([page isVideo]) {
+        [activePage resetLoop];
+        [activePage resetPlayback];
         for (TLPage *previous in stack.viewControllers)
             if ([previous isKindOfClass:[TLPage class]]) [previous resetLoop];
     }
-    [stack pushViewController:page animated:![page opensFullscreen]];
+    [stack pushViewController:page animated:YES];
 }
 
-- (void)refreshLayout {
-    if (pad()) return;
-    UINavigationController *stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
-    TLPage *top = (TLPage *)stack.topViewController;
-    if ([top isKindOfClass:[TLPage class]] && [top inNativeFullscreen]) return;
-    if (![window respondsToSelector:@selector(rootViewController)] || !window.rootViewController)
-        container.view.frame = [[UIScreen mainScreen] applicationFrame];
-    [container.view setNeedsLayout];
-    [stack.view setNeedsLayout];
-    [container.view layoutIfNeeded];
-    [stack.view layoutIfNeeded];
+- (UIView *)playerHost {
+    return container.view;
 }
 
-- (void)statusChanged:(NSNotification *)note {
-    [self refreshLayout];
+- (BOOL)backgrounded {
+    return backgrounded;
+}
+
+- (void)activatePage:(TLPage *)page {
+    if (activePage == page) return;
+    [activePage resetLoop];
+    [activePage resetPlayback];
+    activePage = [page retain];
+    [self refreshPlayback];
+}
+
+- (void)endPage:(TLPage *)page {
+    if (page != activePage) return;
+    [activePage autorelease];
+    activePage = nil;
+    [self refreshPlayback];
+}
+
+- (void)reserveHeight:(CGFloat)height {
+    if (!currentPanel || height == reservedHeight) return;
+    CGFloat change = height - reservedHeight;
+    reservedHeight = height;
+    if ([currentPanel isKindOfClass:[UITableViewController class]]) {
+        UITableView *table = [(UITableViewController *)currentPanel tableView];
+        UIEdgeInsets inset = table.contentInset;
+        inset.bottom += change;
+        table.contentInset = inset;
+        inset = table.scrollIndicatorInsets;
+        inset.bottom += change;
+        table.scrollIndicatorInsets = inset;
+    } else if ([currentPanel isKindOfClass:[TLLogViewer class]]) {
+        [(TLLogViewer *)currentPanel reservePlaybackHeight:height];
+    }
+}
+
+- (void)showPanel:(UIViewController *)panel {
+    if (currentPanel != panel) {
+        [self reserveHeight:0];
+        currentPanel = panel;
+    }
+    [self refreshPlayback];
+}
+
+- (void)hidePanel:(UIViewController *)panel {
+    if (currentPanel != panel) return;
+    [self reserveHeight:0];
+    currentPanel = nil;
+    nowPlaying.hidden = YES;
+}
+
+- (void)togglePlayback {
+    [[activePage player] togglePlay];
+}
+
+- (void)returnToVideo {
+    if (!activePage) return;
+    UINavigationController *stack = activePage.navigationController;
+    if (stack) {
+        if (!pad()) [(UITabBarController *)container setSelectedViewController:stack];
+        [stack popToViewController:activePage animated:YES];
+    } else {
+        stack = pad() ? navigation : (UINavigationController *)[(UITabBarController *)container selectedViewController];
+        [stack pushViewController:activePage animated:YES];
+    }
+}
+
+- (void)refreshPlayback {
+    if (activePage && currentPanel && currentPanel != activePage && !TLBackgroundEnabled()) {
+        [activePage resetPlayback];
+        return;
+    }
+    BOOL show = activePage && currentPanel && currentPanel != activePage;
+    [self reserveHeight:show ? 44 : 0];
+    nowPlaying.hidden = !show;
+    if (!show) return;
+    if (!nowPlaying) {
+        nowPlaying = [[UIView alloc] initWithFrame:CGRectZero];
+        nowPlaying.backgroundColor = [UIColor colorWithWhite:0.92 alpha:1];
+        nowPlaying.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        pauseButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+        [pauseButton addTarget:self action:@selector(togglePlayback) forControlEvents:UIControlEventTouchUpInside];
+        [nowPlaying addSubview:pauseButton];
+        returnButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        returnButton.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        returnButton.titleLabel.lineBreakMode = UILineBreakModeTailTruncation;
+        [returnButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+        [returnButton addTarget:self action:@selector(returnToVideo) forControlEvents:UIControlEventTouchUpInside];
+        [nowPlaying addSubview:returnButton];
+        [container.view addSubview:nowPlaying];
+    }
+    CGRect bounds = pad() ? navigation.view.frame : [(UITabBarController *)container tabBar].frame;
+    CGFloat bottom = pad() ? CGRectGetMaxY(bounds) : CGRectGetMinY(bounds);
+    nowPlaying.frame = CGRectMake(bounds.origin.x, bottom-44, bounds.size.width, 44);
+    pauseButton.frame = CGRectMake(6, 4, 78, 36);
+    returnButton.frame = CGRectMake(90, 0, bounds.size.width-96, 44);
+    [pauseButton setTitle:[[activePage player] playing] ? @"Pause" : @"Resume" forState:UIControlStateNormal];
+    [returnButton setTitle:[NSString stringWithFormat:@"Now Playing ? %@", [activePage videoTitle]]
+                  forState:UIControlStateNormal];
+    [container.view bringSubviewToFront:nowPlaying];
+}
+
+- (void)applicationWillResignActive:(UIApplication *)application {
+    [[activePage player] willResignActive];
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    backgrounded = YES;
+    [[activePage player] enterBackground];
+}
+
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    backgrounded = NO;
+    [[activePage player] becomeActive];
+    [self refreshPlayback];
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+    [activePage resetPlayback];
 }
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
     [defaults() registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
         [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval",
-        [NSNumber numberWithBool:NO], @"ShowShortsInSearch", nil]];
+        [NSNumber numberWithBool:NO], @"ShowShortsInSearch",
+        [NSNumber numberWithBool:pad()], @"CustomFullscreen",
+        [NSNumber numberWithBool:TLBackgroundSupported()], @"BackgroundPlayback", nil]];
     logDevice();
     window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     if (pad()) {
@@ -1221,8 +1359,6 @@ static UIImage *tabImage(NSString *title) {
         [window addSubview:container.view];
     }
     [window makeKeyAndVisible];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(statusChanged:)
-                                                 name:UIApplicationDidChangeStatusBarFrameNotification object:nil];
 }
 
 - (BOOL)application:(UIApplication *)application handleOpenURL:(NSURL *)url {
@@ -1237,7 +1373,9 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [[activePage player] stop];
+    [activePage release];
+    [nowPlaying release];
     [window release];
     [container release];
     [navigation release];

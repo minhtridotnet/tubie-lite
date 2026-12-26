@@ -2,6 +2,7 @@
 #import "HTTP.h"
 #import "Diagnostics.h"
 #import "Paired.h"
+#import "Player.h"
 #import <UIKit/UIKit.h>
 #include <string.h>
 
@@ -334,6 +335,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         if ([self cancelled]) return nil;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         BOOL paired = variant.legacy && variant.audio;
+        variant.backgroundAudio = variant.audio && TLBackgroundSupported();
         int status = TLLoadPlaylists(variant, self);
         if ([self cancelled]) {
             [pool drain];

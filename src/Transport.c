@@ -243,6 +243,7 @@ static int packetError(Track *track, const char *reason, int offset) {
     if (state) {
         const unsigned char *p = track->packet;
         state->packetError = reason;
+        state->packetFlags = (p[1] << 8) | p[3];
         state->pid = p[0] == 0x47 ? packetPID(p) : -1;
         state->adaptation = (p[3] & 0x20) ? p[4] : -1;
         state->payloadOffset = offset;
@@ -269,12 +270,29 @@ static int paddingTail(Track *track, int size) {
     return 0;
 }
 
+// Some encoders set the payload flag on a full adaptation-only video packet.
+static int emptyVideoPayload(Track *track) {
+    unsigned char *p = track->packet;
+    if (!track->available || track->outputPID != VideoPID || p[0] != 0x47 ||
+        (p[1] & 0xc0) || packetPID(p) != track->pid || (p[3] & 0xf0) != 0x30 ||
+        p[4] != 183 || (p[5] & 0x0f)) return 0;
+    int offset = 6;
+    if (p[5] & 0x10) {
+        if ((p[10] & 0x7e) != 0x7e || ((p[10] & 1) << 8 | p[11]) >= 300) return 0;
+        offset += 6;
+    }
+    for (int i = offset; i < Packet; i++) if (p[i] != 0xff) return 0;
+    p[3] &= ~0x10;
+    return 1;
+}
+
 static int nextPacket(Track *track) {
     unsigned char *p = track->packet;
     for (;;) {
         int status = readExact(track, p, Packet);
         if (status != 1) return status < 0 ? TLTruncated : 0;
         int pos = payload(p);
+        if (pos < 0 && emptyVideoPayload(track)) pos = Packet;
         if (pos < 0) {
             if (track->available && track->outputPID == VideoPID && paddingTail(track, Packet)) return 0;
             const char *reason = p[0] != 0x47 ? "sync" : (p[1] & 0x80) ? "transport error" :

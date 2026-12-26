@@ -104,7 +104,7 @@ info = dict(CFBundleIdentifier="com.minhtridotnet.tubielite", CFBundleDisplayNam
             CFBundleURLTypes=[dict(CFBundleURLName="com.minhtridotnet.tubielite", CFBundleURLSchemes=["tubie"])],
             CFBundleIconFiles=[name+".png" for name in icons], UIPrerenderedIcon=True,
             MinimumOSVersion="3.1.3", UIDeviceFamily=[1, 2], LSRequiresIPhoneOS=True,
-            UILaunchImages=phone, UISupportedInterfaceOrientations=orientations)
+            UIBackgroundModes=["audio"], UILaunchImages=phone, UISupportedInterfaceOrientations=orientations)
 info["UILaunchImages~ipad"] = tablet
 info["UISupportedInterfaceOrientations~ipad"] = orientations + ["UIInterfaceOrientationPortraitUpsideDown"]
 (folder / "Info.plist").write_bytes(plistlib.dumps(info))

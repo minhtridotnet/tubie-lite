@@ -83,8 +83,9 @@ int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWri
           (long long)sequence, (long long)state->firstAudio, (long long)state->nextAudio,
           state->frames, (long long)state->adjustment);
     if (state->packetError)
-        TLImportantLog(@"HLS packet error=%s pid=%d adaptation=%d payloadOffset=%d frames=%u",
-                       state->packetError, state->pid, state->adaptation, state->payloadOffset, state->frames);
+        TLImportantLog(@"HLS packet error=%s sequence=%lld offset=%d pid=%d flags=%04x adaptation=%d payloadOffset=%d frames=%u",
+                       state->packetError, (long long)sequence, (last ? a.count : v.count)-188,
+                       state->pid, state->packetFlags, state->adaptation, state->payloadOffset, state->frames);
     // A bad packet can arrive after the other track has been consumed in full.
     // The pool independently checks each response's framing and unread TLS bytes.
     [video recycle:pool];
@@ -189,19 +190,21 @@ int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     if ([job cancelled]) return TLTruncated;
     if (![video renderWithAudio:paired ? audio : nil prefix:paired ? @"" : @"v" legacy:stream.legacy])
         return TLBadPlaylist;
-    if (paired && ![audio storeIndex]) return TLBadPlaylist;
-    if (audio && !paired && ![audio renderWithAudio:nil prefix:@"a" legacy:NO]) return TLBadPlaylist;
-    if (job && (stream.legacy || stream.needsTrackProbe)) {
+    if (job && (stream.legacy || stream.needsTrackProbe || stream.backgroundAudio)) {
         int64_t time = 0;
-        status = probe([video URLForSequence:video.sequence], stream.agent, job, &time, NO, !paired);
-        if (status <= 0) return status;
-        if (paired) {
+        status = probe([video URLForSequence:video.sequence], stream.agent, job, &time, NO, !audio);
+        if (status <= 0 && (stream.legacy || stream.needsTrackProbe)) return status;
+        if ((paired || stream.backgroundAudio) && status > 0) {
             status = probe([audio URLForSequence:video.ended ? audio.sequence : video.sequence],
                            stream.agent, job, &time, YES, NO);
-            if (status <= 0) return status;
-            stream.format = [stream.format stringByAppendingString:@" (combined)"];
+            if (paired && status <= 0) return status;
+            if (stream.backgroundAudio && status > 0) stream.audioFormat = status;
+            if (paired) stream.format = [stream.format stringByAppendingString:@" (combined)"];
         }
     }
+    if (paired && !stream.audioFormat) {
+        if (![audio storeIndex]) return TLBadPlaylist;
+    } else if (audio && ![audio renderAudioFormat:stream.audioFormat legacy:stream.legacy]) return TLBadPlaylist;
     stream.videoList = video;
     stream.audioList = audio;
     return 1;

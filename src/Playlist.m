@@ -218,6 +218,14 @@ int TLPlaylistFailure(NSString *text) {
 }
 
 - (BOOL)renderWithAudio:(TLPlaylist *)audio prefix:(NSString *)prefix legacy:(BOOL)legacy {
+    return [self renderWithAudio:audio prefix:prefix legacy:legacy extension:"ts"];
+}
+
+- (BOOL)renderAudioFormat:(int)format legacy:(BOOL)legacy {
+    return [self renderWithAudio:nil prefix:@"a" legacy:legacy extension:format == TLPairPackedAAC ? "aac" : "ts"];
+}
+
+- (BOOL)renderWithAudio:(TLPlaylist *)audio prefix:(NSString *)prefix legacy:(BOOL)legacy extension:(const char *)extension {
     if (!indexData || (audio && !audio->indexData)) return NO;
     long long first = sequence;
     NSUInteger vi = 0, ai = 0, size = count;
@@ -260,10 +268,10 @@ int TLPlaylistFailure(NSString *text) {
             carry += seconds - rounded;
             seconds = rounded;
         }
-        int n = snprintf(line, sizeof(line), "%s#EXTINF:%.*f,\n%s%lld.ts\n",
+        int n = snprintf(line, sizeof(line), "%s#EXTINF:%.*f,\n%s%lld.%s\n",
                          video[i].discontinuity ? "#EXT-X-DISCONTINUITY\n" : "",
                          legacy ? 0 : 3, seconds,
-                         tag, first+(long long)i);
+                         tag, first+(long long)i, extension);
         if (n < 0 || n >= (int)sizeof(line)) return NO;
         [data appendBytes:line length:n];
     }

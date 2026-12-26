@@ -151,7 +151,7 @@ class Continuity(c.Structure):
         ("first_audio", c.c_int64), ("adjustment", c.c_int64), ("rate", c.c_uint),
         ("remainder", c.c_uint), ("frames", c.c_uint), ("packet_error", c.c_char_p),
         ("pid", c.c_int), ("adaptation", c.c_int), ("payload_offset", c.c_int),
-        ("video_pid", c.c_int), ("audio_pid", c.c_int),
+        ("video_pid", c.c_int), ("audio_pid", c.c_int), ("packet_flags", c.c_int),
     ]
 
 
@@ -228,6 +228,13 @@ def run(library, directory):
         inspect(path)
     sound = packed_audio(frames, 126000)
     normal = mux(video, sound, 2)
+    empty = b"\x47\x01\x00\x30\xb7\x00" + b"\xff"*182
+    assert mux(video + empty, sound, 2) == normal
+    assert mux(video[:len(video)//188//2*188] + empty + video[len(video)//188//2*188:], sound, 2) == normal
+    clock = b"\x47\x01\x00\x30\xb7\x10" + clocks(video)[-1] + b"\xff"*176
+    clocked = mux(video + clock, sound, 2)
+    assert clocks(clocked) == clocks(normal) + [clocks(video)[-1]]
+    check_packets(clocked)
     for padding in (b"\0", b"\xff"):
         assert mux(video + padding*188, sound, 2) == normal
         assert mux(video + padding*319, sound, 2) == normal
@@ -237,6 +244,9 @@ def run(library, directory):
                             (b"\x47\x01\x00\x90" + bytes(184), b"scrambled"),
                             (b"\x47\x81\x00\x10" + bytes(184), b"transport error"),
                             (b"\x47\x01\x00\x30\xff" + bytes(183), b"adaptation"),
+                            (empty[:-1] + b"\0", b"adaptation"),
+                            (b"\x47\x41" + empty[2:], b"adaptation"),
+                            (clock[:10] + b"\0" + clock[11:], b"adaptation"),
                             (b"\x47\x41\x00\x10" + bytes(184), b"PES header")]:
         broken = Continuity()
         mux(video + damaged, sound, -8, state=broken)

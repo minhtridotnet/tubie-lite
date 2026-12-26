@@ -42,6 +42,7 @@ def bundle(read):
     info = plistlib.loads(read("Info.plist"))
     assert info["CFBundleIdentifier"] == "com.minhtridotnet.tubielite"
     assert info["CFBundleVersion"] == "0.1.0"
+    assert info["UIBackgroundModes"] == ["audio"]
     assert info["UIDeviceFamily"] == [1, 2] and info["MinimumOSVersion"] == "3.1.3"
     for file in ["cacert.pem", "licenses/LICENSE", "licenses/MbedTLS.txt", "licenses/MPL-2.0.txt",
                  "licenses/THIRD-PARTY-NOTICES.md", "Default-568h@2x.png", "Default-736h@3x.png", "Placeholder.png"]:

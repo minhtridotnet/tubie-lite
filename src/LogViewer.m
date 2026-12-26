@@ -1,6 +1,11 @@
 #import "LogViewer.h"
 #import "Diagnostics.h"
 
+@protocol TLPanelDelegate
+- (void)showPanel:(UIViewController *)panel;
+- (void)hidePanel:(UIViewController *)panel;
+@end
+
 @interface TLLogViewer ()
 - (void)refresh;
 - (void)readPage;
@@ -57,6 +62,23 @@
     logText.font = [UIFont fontWithName:@"Courier" size:12];
     [self.view addSubview:logText];
     [self refresh];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [(id<TLPanelDelegate>)[[UIApplication sharedApplication] delegate] showPanel:self];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [(id<TLPanelDelegate>)[[UIApplication sharedApplication] delegate] hidePanel:self];
+}
+
+- (void)reservePlaybackHeight:(CGFloat)height {
+    CGRect frame = logText.frame;
+    frame.size.height += playbackHeight - height;
+    playbackHeight = height;
+    logText.frame = frame;
 }
 
 - (void)changeLevel:(UISegmentedControl *)sender {

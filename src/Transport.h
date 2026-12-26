@@ -26,7 +26,7 @@ typedef struct {
     unsigned rate, remainder, frames;
     const char *packetError;
     int pid, adaptation, payloadOffset;
-    int videoPID, audioPID;
+    int videoPID, audioPID, packetFlags;
 } TLContinuity;
 
 int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,

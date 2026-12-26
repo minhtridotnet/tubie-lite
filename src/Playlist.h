@@ -20,6 +20,7 @@
 + (TLPlaylist *)read:(TLReadBytes)reader input:(void *)input base:(NSURL *)url failure:(int *)failure;
 - (BOOL)storeIndex;
 - (BOOL)renderWithAudio:(TLPlaylist *)audio prefix:(NSString *)prefix legacy:(BOOL)legacy;
+- (BOOL)renderAudioFormat:(int)format legacy:(BOOL)legacy;
 - (NSURL *)URLForSequence:(long long)number;
 - (BOOL)discontinuityAt:(long long)number;
 @end
