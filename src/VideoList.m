@@ -1,5 +1,16 @@
 #import "YouTube.h"
 
+NSArray *TLRecentSearches(NSArray *previous, NSString *term) {
+    NSString *query = [term stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![query length]) return previous;
+    NSMutableArray *items = [NSMutableArray arrayWithObject:query];
+    for (NSString *old in previous) {
+        if ([items count] == 15) break;
+        if ([old caseInsensitiveCompare:query] != NSOrderedSame) [items addObject:old];
+    }
+    return items;
+}
+
 static void collectComments(TLJSON *json, int node, NSMutableArray *items) {
     if (!node || [items count] >= 40) return;
     int payload = [json field:@"commentEntityPayload" in:node];

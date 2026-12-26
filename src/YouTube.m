@@ -6,6 +6,8 @@
 #include <string.h>
 
 static NSString *visitor;
+static BOOL tvRejected;
+static NSString * const EmbeddedTV = @"TVHTML5_SIMPLY_EMBEDDED_PLAYER";
 static NSString * const Web = @"WEB";
 static NSString * const Safari = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
@@ -34,7 +36,7 @@ static NSString *escape(NSString *value) {
 
 static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile, NSString **agentOut) {
     NSString *agent = Safari, *version = @"2.20250312.04.00", *number = @"1", *device = @"", *extra = @"";
-    if ([profile isEqualToString:@"TVHTML5_SIMPLY_EMBEDDED_PLAYER"]) {
+    if ([profile isEqualToString:EmbeddedTV]) {
         version = @"2.0";
         number = @"85";
         extra = @",\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com\"}";
@@ -79,7 +81,11 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
                       profile, version, quote(agent), device, visitorField, extra, parameters];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/youtubei/v1/%@?prettyPrint=false", endpoint]];
     TLLog(@"API %@ client=%@", endpoint, profile);
-    NSData *data = [TLHTTP fetch:url headers:headers body:[body dataUsingEncoding:NSUTF8StringEncoding] limit:3*1024*1024];
+    int code = 0;
+    NSData *data = [TLHTTP fetch:url headers:headers body:[body dataUsingEncoding:NSUTF8StringEncoding]
+                           limit:3*1024*1024 status:&code];
+    if ([profile isEqualToString:EmbeddedTV]) tvRejected = TLTVRejected(tvRejected, code);
+    if (!data) TLImportantLog(@"API %@ client=%@ HTTP=%d request failed", endpoint, profile, code);
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     TLJSON *json = [TLJSON parse:data];
     TLLog(@"API %@ parsed=%d elapsed=%ldms", endpoint, json != nil, TLMillisSince(start));
@@ -108,25 +114,11 @@ static NSString *commentToken(TLJSON *json, int node) {
 }
 
 static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
-    TLHTTP *http = [TLHTTP open:url method:@"GET" headers:[NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"] body:nil];
+    TLHTTP *http = [TLHTTP playlist:url headers:[NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"]];
     if (base) *base = http.url;
     NSData *body = [http dataWithLimit:1024*1024];
     if (!body) TLImportantLog(@"HLS playlist request failed HTTP=%d", http.status);
     return body ? [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] autorelease] : nil;
-}
-
-static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe, TLJob *job) {
-    NSURL *base = nil;
-    NSString *text = playlist(url, agent, &base);
-    if (!text) return TLVideoHTTP;
-    NSMutableDictionary *segments = [NSMutableDictionary dictionary];
-    NSString *rewritten = TLRewrite(text, base, @"", segments, legacy);
-    if (!rewritten) return TLPlaylistFailure(text);
-    if (!probe) return 1;
-    for (NSString *line in [rewritten componentsSeparatedByString:@"\n"]) {
-        if ([line hasSuffix:@".ts"]) return TLProbeCombined([segments objectForKey:line], agent, job);
-    }
-    return TLBadPlaylist;
 }
 
 @interface TLJob ()
@@ -196,24 +188,30 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     // Bound simultaneous TLS and JSON allocations even during rapid searches.
     static NSCondition *slots;
-    static int active;
+    static int active, playing;
+    BOOL playback = action == TLPlay || action == TLRetryHLS;
     @synchronized([TLJob class]) {
         if (!slots) slots = [[NSCondition alloc] init];
     }
     [slots lock];
-    while (active >= 3 && ![self cancelled]) [slots wait];
-    active++;
+    while ((playback ? playing : active >= 2) && ![self cancelled])
+        [slots waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    if (playback) playing++;
+    else active++;
     [slots unlock];
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     if (![self cancelled]) {
         static NSString * const actions[] = {@"feed", @"search", @"shorts", @"suggest", @"detail",
                                              @"comments", @"play", @"retry-hls", @"thumbnail", @"related"};
         TLLog(@"job action=%@ queue=%ldms", actions[action], TLMillisSince(queued));
+        [TLHTTP setCurrentJob:self];
         result = [[self load] retain];
+        [TLHTTP setCurrentJob:nil];
         TLLog(@"job action=%@ success=%d cancelled=%d elapsed=%ldms", actions[action], result != nil, [self cancelled], TLMillisSince(start));
     }
     [slots lock];
-    active--;
+    if (playback) playing--;
+    else active--;
     [slots broadcast];
     [slots unlock];
     [self performSelectorOnMainThread:@selector(finish:) withObject:nil waitUntilDone:NO];
@@ -331,18 +329,12 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
 
 - (TLStream *)selectVariant:(NSArray *)variants {
     NSUInteger index = 0;
-    NSMutableDictionary *audioCache = [NSMutableDictionary dictionary];
     for (TLStream *variant in variants) {
         index++;
         if ([self cancelled]) return nil;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         BOOL paired = variant.legacy && variant.audio;
-        int status = paired ? TLProbePair(variant, self, audioCache) :
-            validatePlaylist(variant.url, variant.agent, legacy, variant.needsTrackProbe || legacy, self);
-        if (status > 0 && !paired && variant.audio && ![self cancelled]) {
-            status = validatePlaylist(variant.audio, variant.agent, NO, NO, self);
-            if (status == TLVideoHTTP) status = TLAudioHTTP;
-        }
+        int status = TLLoadPlaylists(variant, self);
         if ([self cancelled]) {
             [pool drain];
             return nil;
@@ -368,7 +360,8 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     NSMutableArray *fallbacks = [NSMutableArray array];
     NSString *params = [NSString stringWithFormat:@"\"videoId\":%@,\"contentCheckOk\":true,\"racyCheckOk\":true", quote(input)];
     NSArray *clients = [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", nil];
-    if (!forceHLS) clients = [[NSArray arrayWithObject:@"TVHTML5_SIMPLY_EMBEDDED_PLAYER"] arrayByAddingObjectsFromArray:clients];
+    if (!forceHLS && !tvRejected) clients = [[NSArray arrayWithObject:EmbeddedTV] arrayByAddingObjectsFromArray:clients];
+    if (!forceHLS && tvRejected) TLLog(@"embedded TV skipped after HTTP 403");
     if (legacy) clients = [clients arrayByAddingObjectsFromArray:[NSArray arrayWithObjects:@"IOS", @"ANDROID", nil]];
     for (NSString *client in clients) {
         if ([self cancelled]) return nil;
@@ -378,8 +371,8 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
         int streaming = [json field:@"streamingData" in:1];
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
-        NSString *diagnostic = @"skipped";
-        NSArray *urls = forceHLS ? nil : TLProgressiveCandidates(json, &diagnostic);
+        NSString *diagnostic = json ? @"skipped" : @"unavailable";
+        NSArray *urls = forceHLS || !json ? nil : TLProgressiveCandidates(json, &diagnostic);
         TLImportantLog(@"player client=%@ status=%@ itag18=%@ hls=%d", client, status ?: @"missing", diagnostic, [hls length] > 0);
         NSURL *mp4 = nil;
         for (NSURL *url in urls) {

@@ -2,6 +2,8 @@
 #import "Diagnostics.h"
 #import "ConnectionPool.h"
 #include <assert.h>
+#include <stdio.h>
+#include <string.h>
 
 static TLJSON *parse(NSString *text) {
     return [TLJSON parse:[text dataUsingEncoding:NSUTF8StringEncoding]];
@@ -84,6 +86,73 @@ static void checkPlayback(void) {
     assert([[[comments objectAtIndex:0] objectForKey:@"author"] isEqualToString:@"Alice"]);
     assert([[[comments objectAtIndex:1] objectForKey:@"author"] isEqualToString:@"Bob"]);
     assert([[[comments objectAtIndex:1] objectForKey:@"text"] isEqualToString:@"Two"]);
+}
+
+typedef struct {
+    const unsigned char *bytes;
+    NSUInteger length, position;
+    BOOL interrupted;
+} FixtureInput;
+
+static int readFixture(void *context, void *bytes, int length) {
+    FixtureInput *input = context;
+    if (input->position == input->length) return input->interrupted ? -1 : 0;
+    NSUInteger count = MIN((NSUInteger)length, input->length-input->position);
+    memcpy(bytes, input->bytes+input->position, count);
+    input->position += count;
+    return (int)count;
+}
+
+static TLPlaylist *parsePlaylist(NSString *text, NSURL *base) {
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    FixtureInput input = {[data bytes], [data length], 0, NO};
+    int failure;
+    return [TLPlaylist read:readFixture input:&input base:base failure:&failure];
+}
+
+static void checkLongPlaylist(NSURL *base) {
+    NSMutableData *data = [NSMutableData data];
+    [data appendBytes:"#EXTM3U\n" length:8];
+    for (int i = 0; i < 7200; i++) {
+        char line[1200];
+        int length = snprintf(line, sizeof(line), "#EXTINF:5,\n%d.ts?padding=%01150d\n", i, i);
+        [data appendBytes:line length:length];
+    }
+    [data appendBytes:"#EXT-X-ENDLIST\n" length:15];
+    assert([data length] > 8*1024*1024);
+    FixtureInput input = {[data bytes], [data length], 0, NO};
+    int failure;
+    TLPlaylist *list = [TLPlaylist read:readFixture input:&input base:base failure:&failure];
+    assert(list.ended && list.count == 7200 && [list renderWithAudio:nil prefix:@"v" legacy:YES]);
+    assert([list.body length] < 256*1024);
+    assert([[[list URLForSequence:7199] path] hasSuffix:@"7199.ts"]);
+    assert(![list URLForSequence:7200]);
+    NSData *reply = TLPlaylistResponse(list.body, @"bytes=-15", NO);
+    NSString *text = [[[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding] autorelease];
+    assert([text hasSuffix:@"#EXT-X-ENDLIST\n"]);
+    input.position = 0;
+    input.length = 0;
+    input.interrupted = YES;
+    assert(![TLPlaylist read:readFixture input:&input base:base failure:&failure] && failure == TLTruncated);
+    input.position = 0;
+    input.length = 4198;
+    input.interrupted = YES;
+    assert(![TLPlaylist read:readFixture input:&input base:base failure:&failure] && failure == TLTruncated);
+    input.position = 0;
+    input.interrupted = NO;
+    input.bytes = (const unsigned char *)"#EXTM3U\n#EXTINF:5,\n";
+    input.length = strlen((const char *)input.bytes);
+    assert(![TLPlaylist read:readFixture input:&input base:base failure:&failure] && failure == TLTruncated);
+}
+
+static void checkSearch(void) {
+    NSArray *recent = [NSArray array];
+    for (int i = 0; i < 20; i++) recent = TLRecentSearches(recent, [NSString stringWithFormat:@"Term %d", i]);
+    assert([recent count] == 15 && [[recent lastObject] isEqualToString:@"Term 5"]);
+    recent = TLRecentSearches(recent, @" term 6 ");
+    assert([recent count] == 15 && [[recent objectAtIndex:0] isEqualToString:@"term 6"]);
+    assert(![recent containsObject:@"Term 6"] && TLRecentSearches(recent, @" \n") == recent);
+    assert(!TLTVRejected(NO, 500) && TLTVRejected(NO, 403) && TLTVRejected(YES, 200));
 }
 
 static void checkLog(void) {
@@ -187,6 +256,7 @@ int main(void) {
     checkPages();
     checkPlayback();
     checkConnections();
+    checkSearch();
     assert([[TLThumbnailURL(@"abcdefghijk") absoluteString] isEqualToString:@"https://i.ytimg.com/vi/abcdefghijk/default.jpg"]);
     NSString *route = @"/abcd1234/";
     assert([TLProxyKey(@"/abcd1234/video.mp4", route) isEqualToString:@"video.mp4"]);
@@ -274,10 +344,11 @@ int main(void) {
     assert(!TLTransportTracks(packet, 187));
     packet[7] = 255;
     assert(!TLTransportTracks(packet, sizeof(packet)));
-    NSString *legacy = TLRewrite(@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:5\n#EXTINF:4.75,\n1.ts\n#EXT-X-ENDLIST\n",
-                                  base, @"v", [NSMutableDictionary dictionary], YES);
+    TLPlaylist *single = parsePlaylist(@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:5\n#EXTINF:4.75,\n1.ts\n#EXT-X-ENDLIST\n", base);
+    assert([single renderWithAudio:nil prefix:@"v" legacy:YES]);
+    NSData *body = single.body;
+    NSString *legacy = [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] autorelease];
     assert([legacy isEqualToString:@"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:5,\nv0.ts\n#EXT-X-ENDLIST\n"]);
-    NSData *body = [legacy dataUsingEncoding:NSUTF8StringEncoding];
     NSData *reply = TLPlaylistResponse(body, @"bytes=0-1", NO);
     NSString *response = [[[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding] autorelease];
     assert([response hasPrefix:@"HTTP/1.1 206"] && [response hasSuffix:@"Content-Length: 2\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n#E"]);
@@ -288,27 +359,26 @@ int main(void) {
     assert([response hasPrefix:@"HTTP/1.1 416"] && [response hasSuffix:@"\r\n\r\n"]);
     NSMutableString *live = [NSMutableString stringWithString:@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:50\n#EXT-X-DISCONTINUITY\n"];
     for (int i = 0; i < 12; i++) [live appendFormat:@"#EXTINF:5,\n../%d.ts\n", i];
-    NSMutableDictionary *map = [NSMutableDictionary dictionary];
-    NSString *output = TLRewrite(live, base, @"http://127.0.0.1:1/x/", map, NO);
-    assert([map count] == 8 && [output rangeOfString:@"#EXT-X-MEDIA-SEQUENCE:54"].location != NSNotFound);
+    TLPlaylist *window = parsePlaylist(live, base);
+    assert(window.count == 8 && window.sequence == 54);
+    assert([window renderWithAudio:nil prefix:@"v" legacy:NO]);
+    NSString *output = [[[NSString alloc] initWithData:window.body encoding:NSUTF8StringEncoding] autorelease];
     assert([output rangeOfString:@"#EXT-X-DISCONTINUITY-SEQUENCE:1"].location != NSNotFound);
-    assert([[[map objectForKey:@"http://127.0.0.1:1/x/54.ts"] path] isEqualToString:@"/4.ts"]);
+    assert([[[window URLForSequence:54] path] isEqualToString:@"/4.ts"]);
     [live appendString:@"#EXT-X-ENDLIST\n"];
-    assert(TLRewrite(live, base, @"x", map, NO) && [map count] == 20);
-    assert(!TLRewrite(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base, @"x", map, NO));
-    assert(!TLRewrite(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base, @"x", map, YES));
-    NSString *v = @"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nv0.ts\n#EXTINF:4,\nv1.ts\n";
-    NSString *a = @"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4.02,\na0.aac\n#EXTINF:4,\na1.aac\n";
-    [map removeAllObjects];
-    output = TLPairPlaylist(v, base, a, base, @"", map);
-    assert([output hasSuffix:@"#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4,\n11.ts\n"] && [map count] == 1);
-    NSArray *urls = [map objectForKey:@"11.ts"];
-    assert([[[urls objectAtIndex:0] path] hasSuffix:@"v1.ts"] && [[[urls objectAtIndex:1] path] hasSuffix:@"a0.aac"]);
-    assert(!TLPairPlaylist(v, base, @"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2,\na.ts\n", base, @"", map));
-    assert(!TLPairPlaylist(v, base, @"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:4,\nx.ts\n", base, @"", map));
-    assert(!TLPairPlaylist(v, base, @"#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:4,\nx.m4s\n", base, @"", map));
-    [map removeAllObjects];
-    assert(TLPairPlaylist(live, base, live, base, @"", map) && [map count] == 12);
+    assert(parsePlaylist(live, base).count == 12);
+    assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base));
+    assert(!parsePlaylist(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base));
+    assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:4,\nx.ts\n", base));
+    TLPlaylist *v = parsePlaylist(@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nv0.ts\n#EXTINF:4,\nv1.ts\n", base);
+    TLPlaylist *a = parsePlaylist(@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4.02,\na0.aac\n#EXTINF:4,\na1.aac\n", base);
+    assert([v renderWithAudio:a prefix:@"" legacy:YES] && v.count == 1 && v.sequence == 11);
+    assert([[[v URLForSequence:11] path] hasSuffix:@"v1.ts"] && [[[a URLForSequence:11] path] hasSuffix:@"a0.aac"]);
+    TLPlaylist *wrong = parsePlaylist(@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2,\na.ts\n", base);
+    assert(![wrong renderWithAudio:a prefix:@"" legacy:YES]);
+    assert([a storeIndex] && [[[a URLForSequence:11] path] hasSuffix:@"a0.aac"]);
+    assert([parsePlaylist(live, base) renderWithAudio:parsePlaylist(live, base) prefix:@"" legacy:YES]);
+    checkLongPlaylist(base);
     assert(TLValidRange(@"bytes=0-") && TLValidRange(@"bytes=-100") && TLValidRange(@"bytes=10-20"));
     assert(!TLValidRange(@"bytes=0-10,20-30") && !TLValidRange(@"bytes=-"));
     long long start, length;

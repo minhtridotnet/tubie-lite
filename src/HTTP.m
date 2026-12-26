@@ -1,5 +1,9 @@
 #import "HTTP.h"
 #import "Diagnostics.h"
+#import "YouTube.h"
+#include <netdb.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <errno.h>
 #include <psa/crypto.h>
@@ -30,7 +34,73 @@ static void loadRoots(void) {
     if (!ready) TLImportantLog(@"TLS trust store unavailable");
 }
 
+static NSString * const JobKey = @"TubieLite.networkJob";
+
+static TLJob *currentJob(void) {
+    return [[[NSThread currentThread] threadDictionary] objectForKey:JobKey];
+}
+
+static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout) {
+    struct addrinfo hints = {0}, *addresses = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    if (getaddrinfo(host, "443", &hints, &addresses)) return MBEDTLS_ERR_NET_UNKNOWN_HOST;
+    int result = MBEDTLS_ERR_NET_CONNECT_FAILED;
+    TLJob *job = currentJob();
+    for (struct addrinfo *addr = addresses; addr && ![job cancelled]; addr = addr->ai_next) {
+        if (TLMillisSince(start) >= 8000) {
+            *timeout = YES;
+            break;
+        }
+        int fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+        if (fd < 0) continue;
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(fd);
+            continue;
+        }
+        int connected = connect(fd, addr->ai_addr, addr->ai_addrlen);
+        if (connected < 0 && errno == EINPROGRESS) {
+            struct pollfd watch = {fd, POLLOUT, 0};
+            while (![job cancelled]) {
+                long left = 8000 - TLMillisSince(start);
+                if (left <= 0) {
+                    *timeout = YES;
+                    break;
+                }
+                int n = poll(&watch, 1, (int)MIN(left, 200L));
+                if (!n || (n < 0 && errno == EINTR)) continue;
+                int error = 0;
+                socklen_t length = sizeof(error);
+                if (n > 0 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) && !error)
+                    connected = 0;
+                break;
+            }
+        }
+        if (!connected && ![job cancelled] && !fcntl(fd, F_SETFL, flags)) {
+            net->fd = fd;
+            result = 0;
+            break;
+        }
+        close(fd);
+        if (*timeout) break;
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+@interface TLHTTP ()
++ (TLHTTP *)open:(NSURL *)target method:(NSString *)method headers:(NSDictionary *)fields body:(NSData *)body retryTimeout:(BOOL)retry;
+@end
+
 @implementation TLHTTP
++ (void)setCurrentJob:(TLJob *)job {
+    NSMutableDictionary *dictionary = [[NSThread currentThread] threadDictionary];
+    if (job) [dictionary setObject:job forKey:JobKey];
+    else [dictionary removeObjectForKey:JobKey];
+}
+
 @synthesize status, headers, url;
 
 + (NSUInteger)rootCertificateCount {
@@ -74,7 +144,7 @@ static void loadRoots(void) {
     mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
     mbedtls_ssl_conf_read_timeout(&config, 15000);
     if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host)) return NO;
-    int error = mbedtls_net_connect(&socket, host, "443", MBEDTLS_NET_PROTO_TCP);
+    int error = connectTCP(&socket, host, &timedOut);
     if (error) {
         TLImportantLog(@"TCP failed code=%d elapsed=%ldms", error, TLMillisSince(start));
         return NO;
@@ -106,6 +176,7 @@ static void loadRoots(void) {
 }
 
 - (int)fill {
+    if ([currentJob() cancelled]) return -1;
     if (cursor < available) return available - cursor;
     cursor = 0;
     available = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
@@ -180,13 +251,27 @@ static void loadRoots(void) {
 }
 
 + (TLHTTP *)open:(NSURL *)target method:(NSString *)method headers:(NSDictionary *)fields body:(NSData *)body {
-    for (int i = 0; i < 5 && target; i++) {
+    return [self open:target method:method headers:fields body:body retryTimeout:NO];
+}
+
++ (TLHTTP *)playlist:(NSURL *)target headers:(NSDictionary *)fields {
+    return [self open:target method:@"GET" headers:fields body:nil retryTimeout:YES];
+}
+
++ (TLHTTP *)open:(NSURL *)target method:(NSString *)method headers:(NSDictionary *)fields body:(NSData *)body retryTimeout:(BOOL)retry {
+    for (int i = 0; i < 5 && target && ![currentJob() cancelled]; i++) {
         TLHTTP *http = [[self alloc] init];
         http->url = [[target absoluteURL] retain];
         NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
         if (![http connect] || ![http request:method fields:fields body:body]) {
             TLImportantLog(@"HTTP %@ failed elapsed=%ldms", method, TLMillisSince(start));
+            BOOL again = retry && http->timedOut;
             [http release];
+            if (again) {
+                retry = NO;
+                i--;
+                continue;
+            }
             return nil;
         }
         TLLog(@"HTTP %@ status=%d headers=%ldms", method, http->status, TLMillisSince(start));
@@ -267,6 +352,10 @@ static void loadRoots(void) {
 }
 
 + (NSData *)fetch:(NSURL *)target headers:(NSDictionary *)fields body:(NSData *)body limit:(NSUInteger)limit {
+    return [self fetch:target headers:fields body:body limit:limit status:NULL];
+}
+
++ (NSData *)fetch:(NSURL *)target headers:(NSDictionary *)fields body:(NSData *)body limit:(NSUInteger)limit status:(int *)code {
     // API and thumbnail requests share a pool separate from media sessions.
     NSString *host = [target host];
     if (![[target scheme] isEqualToString:@"https"] || [target user] || [target port] ||
@@ -274,6 +363,7 @@ static void loadRoots(void) {
         return [[self open:target method:body ? @"POST" : @"GET" headers:fields body:body] dataWithLimit:limit];
     TLConnectionPool *pool = [self sharedPool];
     TLHTTP *http = [self pooledRequest:target fields:fields body:body pool:pool segment:NO];
+    if (code) *code = http.status;
     NSData *data = [http dataWithLimit:limit];
     if (data) [http recycle:pool];
     return data;

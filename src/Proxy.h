@@ -5,15 +5,21 @@
 @interface TLProxy : NSObject {
     int listener, workers;
     BOOL stopped, failed, requestedLastSegment;
-    NSString *prefix, *route, *lastSegment;
+    NSString *prefix, *route;
+    BOOL finitePair;
+    NSTimeInterval refreshed;
     TLStream *stream;
-    NSMutableDictionary *segments;
+    NSLock *playlistLock;
+    NSCondition *resolution;
+    NSString *mediaRoute;
+    TLPlaylist *videoList, *audioList;
     NSLock *pairLock;
     TLConnectionPool *connections;
     NSUInteger requests;
     unsigned long long bytes;
 }
 - (NSURL *)start:(TLStream *)source;
+- (BOOL)publish:(TLStream *)source;
 - (void)stop;
 - (void)clearConnections;
 - (NSString *)statistics;

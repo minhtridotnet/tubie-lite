@@ -5,11 +5,13 @@
 #import "Transport.h"
 #import "LogViewer.h"
 #include <sys/sysctl.h>
+#include <math.h>
 
 #ifndef TL_BUILD_ID
 #define TL_BUILD_ID "local"
 #endif
 
+static NSString * const RecentSearches = @"recentSearches";
 static NSString * const History = @"History";
 static NSString * const Later = @"Watch Later";
 static NSString * const Channels = @"Subscriptions";
@@ -69,7 +71,7 @@ static NSArray *destinations(void) {
     return [NSArray arrayWithObjects:@"Home", Channels, @"Shorts", @"Search", @"Library", nil];
 }
 
-@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate> {
+@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate, UIAlertViewDelegate> {
     Page page;
     NSString *input, *token, *query;
     NSMutableDictionary *video;
@@ -91,11 +93,12 @@ static NSArray *destinations(void) {
     UIPopoverController *popover;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
     BOOL loop, replay;
-    UIView *fullscreenWait;
+    BOOL pendingNative, retryDirect, showingRecent;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
 - (id)initVideo:(NSDictionary *)item;
 - (BOOL)isVideo;
+- (BOOL)inNativeFullscreen;
 - (BOOL)opensFullscreen;
 - (void)resetLoop;
 @end
@@ -107,6 +110,7 @@ static NSArray *destinations(void) {
 }
 - (void)open:(TLPage *)page;
 - (void)selectDestination:(NSUInteger)index;
+- (void)refreshLayout;
 @end
 
 static TLApp *app(void) {
@@ -165,8 +169,8 @@ static UIImage *tabImage(NSString *title) {
 - (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry;
 - (void)resetPlayback;
 - (void)startPrepared;
+- (void)showRecentSearches;
 - (void)start;
-- (void)hideFullscreenWait;
 - (NSString *)settingKey:(NSString *)item;
 @end
 
@@ -210,7 +214,6 @@ static UIImage *tabImage(NSString *title) {
     [playback cancel];
     [playback release];
     [player release];
-    [fullscreenWait removeFromSuperview];
     [popover release];
     [super dealloc];
 }
@@ -383,6 +386,7 @@ static UIImage *tabImage(NSString *title) {
         search.delegate = self;
         search.placeholder = @"Search YouTube";
         self.navigationItem.titleView = search;
+        if (![query length]) [self showRecentSearches];
     } else if (page == Detail) {
         [self buildDetail];
     } else if (page == Browse && [input isEqualToString:@"FEwhat_to_watch"]) {
@@ -406,6 +410,10 @@ static UIImage *tabImage(NSString *title) {
     else if (page == Search && [query length]) [self load:TLSearch value:query];
 }
 
+- (BOOL)inNativeFullscreen {
+    return [player usingSystemFullscreen];
+}
+
 - (BOOL)isVideo {
     return page == Detail;
 }
@@ -422,34 +430,15 @@ static UIImage *tabImage(NSString *title) {
     loop = NO;
 }
 
-- (void)showFullscreenWait {
-    UIWindow *window = self.view.window;
-    if (fullscreenWait || !window) return;
-    UIView *root = window;
-    if ([window respondsToSelector:@selector(rootViewController)] && window.rootViewController)
-        root = window.rootViewController.view;
-    fullscreenWait = [[[UIView alloc] initWithFrame:root.bounds] autorelease];
-    fullscreenWait.backgroundColor = [UIColor blackColor];
-    fullscreenWait.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [root addSubview:fullscreenWait];
-    CGFloat x = root.bounds.size.width/2, y = root.bounds.size.height/2;
-    UIActivityIndicatorView *indicator = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
-    indicator.center = CGPointMake(x, y);
-    indicator.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
-                                 UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [fullscreenWait addSubview:indicator];
-    [indicator startAnimating];
-    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    cancel.frame = CGRectMake(x-50, y+40, 100, 44);
-    cancel.autoresizingMask = indicator.autoresizingMask;
-    [cancel setTitle:@"Cancel" forState:UIControlStateNormal];
-    [cancel addTarget:self action:@selector(resetPlayback) forControlEvents:UIControlEventTouchUpInside];
-    [fullscreenWait addSubview:cancel];
-}
-
-- (void)hideFullscreenWait {
-    [fullscreenWait removeFromSuperview];
-    fullscreenWait = nil;
+- (void)restorePortrait {
+    if (pad()) return;
+    UIApplication *application = [UIApplication sharedApplication];
+    [application setStatusBarHidden:NO animated:NO];
+    [application setStatusBarOrientation:UIInterfaceOrientationPortrait animated:NO];
+    if ([UIViewController respondsToSelector:@selector(attemptRotationToDeviceOrientation)])
+        [UIViewController attemptRotationToDeviceOrientation];
+    [app() refreshLayout];
+    [app() performSelector:@selector(refreshLayout) withObject:nil afterDelay:0.35];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -458,9 +447,9 @@ static UIImage *tabImage(NSString *title) {
     TLLog(@"screen appear page=%@", pageName(page));
     if (page == Local) [self setItems:library(input)];
     else if (page == Settings) [self.tableView reloadData];
+    else if (page == Search && ![search.text length]) [self showRecentSearches];
     else if (page == Detail) {
         [self layoutDetail];
-        if ([self opensFullscreen]) [self showFullscreenWait];
         if (!playback && !prepared && !starting && !unavailable && !replay) [self resolve];
     }
     [self loadIfNeeded];
@@ -492,7 +481,6 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)viewDidUnload {
     [super viewDidUnload];
-    [self hideFullscreenWait];
     [player stop];
     [player release];
     player = nil;
@@ -538,7 +526,25 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)orientation {
-    return pad() || orientation != UIInterfaceOrientationPortraitUpsideDown;
+    return pad() || orientation == UIInterfaceOrientationPortrait;
+}
+
+- (void)showRecentSearches {
+    showingRecent = YES;
+    [self setItems:library(RecentSearches)];
+}
+
+- (void)enableSearchKey:(UIView *)view {
+    if ([view isKindOfClass:[UITextField class]]) {
+        UITextField *field = (UITextField *)view;
+        field.enablesReturnKeyAutomatically = NO;
+        field.returnKeyType = UIReturnKeySearch;
+    }
+    for (UIView *child in view.subviews) [self enableSearchKey:child];
+}
+
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)bar {
+    [self enableSearchKey:bar];
 }
 
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
@@ -547,6 +553,13 @@ static UIImage *tabImage(NSString *title) {
     query = nil;
     [self cancelRequest];
     [self resetPages];
+    [self clearImages];
+    [self enableSearchKey:bar];
+    if (![[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length]) {
+        [self showRecentSearches];
+        return;
+    }
+    showingRecent = NO;
     [self setItems:nil];
     if ([text length] > 1) [self performSelector:@selector(suggest) withObject:nil afterDelay:0.4];
 }
@@ -558,9 +571,14 @@ static UIImage *tabImage(NSString *title) {
 - (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [bar resignFirstResponder];
+    NSString *term = [bar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![term length]) return;
+    showingRecent = NO;
     [query release];
-    query = [bar.text copy];
-    if ([query length]) [self load:TLSearch value:query];
+    query = [term copy];
+    bar.text = query;
+    [defaults() setObject:TLRecentSearches(library(RecentSearches), query) forKey:RecentSearches];
+    [self load:TLSearch value:query];
 }
 
 - (void)buildDetail {
@@ -625,6 +643,7 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)old {
     if (page == Detail) [self layoutDetail];
+    if (page == Comments) [self.tableView reloadData];
     if (message && !message.hidden) [self showStatus:message.text loading:[spinner isAnimating] retry:!retryButton.hidden];
 }
 
@@ -674,8 +693,7 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)resetPlayback {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(restartLoop) object:nil];
-    if (fullscreenWait) firstAppearance = NO;
-    [self hideFullscreenWait];
+    pendingNative = retryDirect = NO;
     [playback cancel];
     [playback release];
     playback = nil;
@@ -692,10 +710,16 @@ static UIImage *tabImage(NSString *title) {
     if (starting) return;
     replay = NO;
     retry = NO;
-    if ([self needsFullscreen]) [self showFullscreenWait];
+    retryDirect = NO;
     if (!prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
         playWhenReady = YES;
         [self resolve];
+        if (!pad() && [self needsFullscreen]) {
+            play.hidden = poster.hidden = YES;
+            [playSpinner stopAnimating];
+            pendingNative = starting = YES;
+            if (![player start:nil video:input delegate:self]) [self playbackEnded:TLPlaybackError];
+        }
     } else [self startPrepared];
 }
 
@@ -718,12 +742,12 @@ static UIImage *tabImage(NSString *title) {
     [playSpinner startAnimating];
     retry = prepared.variant != nil;
     BOOL started = [player start:prepared video:input delegate:self];
-    [self hideFullscreenWait];
     if (!started) [self playbackEnded:TLPlaybackError];
 }
 
 - (void)playbackReady {
     [playSpinner stopAnimating];
+    pendingNative = NO;
     save(History, video, NO);
 }
 
@@ -733,6 +757,17 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)playbackEnded:(TLPlaybackOutcome)outcome {
     BOOL error = outcome == TLPlaybackError;
+    if (pendingNative) {
+        pendingNative = starting = NO;
+        if (outcome == TLDismissed) {
+            [self resetPlayback];
+            return;
+        }
+        retryDirect = YES;
+        TLImportantLog(@"pending player ended, retrying resolved URL");
+        if (prepared) [self startPrepared];
+        return;
+    }
     replay = outcome == TLCompleted;
     starting = NO;
     [playSpinner stopAnimating];
@@ -742,7 +777,7 @@ static UIImage *tabImage(NSString *title) {
     [play setTitle:replay ? @"Replay" : @"Play" forState:UIControlStateNormal];
     if (replay && loop) {
         [self performSelector:@selector(restartLoop) withObject:nil afterDelay:0];
-    } else if (error && ([prepared.alternatives count] || (!retry && ![defaults() boolForKey:@"ForceHLS"]))) {
+    } else if (error && !retryDirect && ([prepared.alternatives count] || (!retry && ![defaults() boolForKey:@"ForceHLS"]))) {
         retry = YES;
         playWhenReady = YES;
         TLImportantLog(@"player retrying with HLS");
@@ -785,9 +820,15 @@ static UIImage *tabImage(NSString *title) {
         playback = nil;
         prepared = [result retain];
         if (prepared) TLImportantLog(@"stream selected video=%@ client=%@ format=%@", input, prepared.client, prepared.format);
-        if (prepared && playWhenReady) [self startPrepared];
+        if (prepared && pendingNative) {
+            playWhenReady = NO;
+            if (![player publish:prepared]) {
+                [player stop];
+                [self playbackEnded:TLPlaybackError];
+            }
+        } else if (prepared && playWhenReady) [self startPrepared];
         else {
-            [self hideFullscreenWait];
+            if (pendingNative) [self resetPlayback];
             [playSpinner stopAnimating];
             play.hidden = NO;
             [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
@@ -841,19 +882,24 @@ static UIImage *tabImage(NSString *title) {
 
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (page == Detail && section == 0) return 2;
+    if (showingRecent && [items count]) return [items count]+1;
     return [items count] + ([previousPages count] ? 1 : 0) + ([currentPage hasNext] ? 1 : 0);
 }
 
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    if (showingRecent && [items count]) return @"Recent searches";
     return page == Detail && section == 1 && ([items count] || [currentPage hasNext]) ? @"Related videos" : nil;
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
-    if ([self isPrevious:path] || [self isMore:path]) return 44;
+    if ((page == Detail && path.section == 0) || showingRecent || [self isPrevious:path] || [self isMore:path]) return 44;
     if (page == Search && [[self itemAtPath:path] isKindOfClass:[NSString class]]) return 44;
     if (page != Comments) return table.rowHeight;
     NSString *text = [[items objectAtIndex:path.row] objectForKey:@"text"];
-    return MAX(44, [text sizeWithFont:[UIFont systemFontOfSize:15] constrainedToSize:CGSizeMake(table.bounds.size.width-30, 10000) lineBreakMode:UILineBreakModeWordWrap].height + 41);
+    CGFloat width = MAX(1, table.bounds.size.width-30);
+    CGSize size = [text sizeWithFont:[UIFont systemFontOfSize:15] constrainedToSize:CGSizeMake(width, 1000000)
+                       lineBreakMode:UILineBreakModeWordWrap];
+    return ceil(size.height) + 46;
 }
 
 - (void)thumbnail:(NSString *)key {
@@ -879,12 +925,13 @@ static UIImage *tabImage(NSString *title) {
             body.numberOfLines = 0;
             body.font = [UIFont systemFontOfSize:15];
             body.lineBreakMode = UILineBreakModeWordWrap;
-            body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            body.autoresizingMask = UIViewAutoresizingFlexibleWidth;
             [cell.contentView addSubview:body];
         }
         NSDictionary *comment = [items objectAtIndex:path.row];
         UILabel *body = (UILabel *)[cell.contentView viewWithTag:10];
-        body.frame = CGRectMake(15, 31, table.bounds.size.width-30, [self tableView:table heightForRowAtIndexPath:path]-41);
+        CGFloat height = [self tableView:table heightForRowAtIndexPath:path];
+        body.frame = CGRectMake(15, 31, MAX(1, table.bounds.size.width-30), height-41);
         body.text = [comment objectForKey:@"text"];
         UILabel *author = (UILabel *)[cell.contentView viewWithTag:11];
         author.text = [comment objectForKey:@"author"];
@@ -911,6 +958,8 @@ static UIImage *tabImage(NSString *title) {
     BOOL heading = page == Library || page == Settings || page == Interval || (page == Detail && path.section == 0);
     cell.textLabel.font = heading ? [UIFont boldSystemFontOfSize:17] : [UIFont systemFontOfSize:15];
     cell.textLabel.numberOfLines = 2;
+    cell.textLabel.textAlignment = UITextAlignmentLeft;
+    cell.textLabel.textColor = [UIColor blackColor];
     cell.detailTextLabel.text = nil;
     cell.imageView.image = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
@@ -925,6 +974,12 @@ static UIImage *tabImage(NSString *title) {
         cell.textLabel.text = [token length] ? @"Comments" : (request && !loadingPage) ? @"Comment" : @"Comments unavailable";
         if ([token length]) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         else cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    if (showingRecent && path.row == (NSInteger)[items count]) {
+        cell.textLabel.text = @"Clear recent searches";
+        cell.textLabel.textAlignment = UITextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor grayColor];
         return cell;
     }
     if ([self isPrevious:path] || [self isMore:path]) {
@@ -978,6 +1033,25 @@ static UIImage *tabImage(NSString *title) {
     [defaults() setBool:toggle.on forKey:[self settingKey:[items objectAtIndex:toggle.tag]]];
 }
 
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)index {
+    if (index == alertView.cancelButtonIndex) return;
+    [defaults() removeObjectForKey:RecentSearches];
+    if (showingRecent) [self showRecentSearches];
+}
+
+- (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)path {
+    return showingRecent && path.row < (NSInteger)[items count];
+}
+
+- (void)tableView:(UITableView *)table commitEditingStyle:(UITableViewCellEditingStyle)style
+    forRowAtIndexPath:(NSIndexPath *)path {
+    if (style != UITableViewCellEditingStyleDelete || ![self tableView:table canEditRowAtIndexPath:path]) return;
+    NSMutableArray *recent = [NSMutableArray arrayWithArray:items];
+    [recent removeObjectAtIndex:path.row];
+    [defaults() setObject:recent forKey:RecentSearches];
+    [self showRecentSearches];
+}
+
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (page == Detail && path.section == 0) {
@@ -986,6 +1060,13 @@ static UIImage *tabImage(NSString *title) {
         return;
     }
     if (page == Comments) return;
+    if (showingRecent && path.row == (NSInteger)[items count]) {
+        [search resignFirstResponder];
+        UIAlertView *prompt = [[[UIAlertView alloc] initWithTitle:@"Clear recent searches?" message:nil delegate:self
+                                               cancelButtonTitle:@"Cancel" otherButtonTitles:@"Clear", nil] autorelease];
+        [prompt show];
+        return;
+    }
     if ([self isPrevious:path]) return [self previousPage];
     if ([self isMore:path]) return [self loadNextPage];
     id item = [self itemAtPath:path];
@@ -1054,6 +1135,23 @@ static UIImage *tabImage(NSString *title) {
     [stack pushViewController:page animated:![page opensFullscreen]];
 }
 
+- (void)refreshLayout {
+    if (pad()) return;
+    UINavigationController *stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
+    TLPage *top = (TLPage *)stack.topViewController;
+    if ([top isKindOfClass:[TLPage class]] && [top inNativeFullscreen]) return;
+    if (![window respondsToSelector:@selector(rootViewController)] || !window.rootViewController)
+        container.view.frame = [[UIScreen mainScreen] applicationFrame];
+    [container.view setNeedsLayout];
+    [stack.view setNeedsLayout];
+    [container.view layoutIfNeeded];
+    [stack.view layoutIfNeeded];
+}
+
+- (void)statusChanged:(NSNotification *)note {
+    [self refreshLayout];
+}
+
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
     [defaults() registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
         [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval", nil]];
@@ -1092,6 +1190,8 @@ static UIImage *tabImage(NSString *title) {
         [window addSubview:container.view];
     }
     [window makeKeyAndVisible];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(statusChanged:)
+                                                 name:UIApplicationDidChangeStatusBarFrameNotification object:nil];
 }
 
 - (BOOL)application:(UIApplication *)application handleOpenURL:(NSURL *)url {
@@ -1105,6 +1205,7 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [window release];
     [container release];
     [navigation release];

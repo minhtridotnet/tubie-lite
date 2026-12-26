@@ -4,51 +4,6 @@
 #import "YouTube.h"
 #include <string.h>
 
-int TLPlaylistFailure(NSString *text) {
-    if (![text length]) return TLBadPlaylist;
-    NSString *lower = [text lowercaseString];
-    if ([lower rangeOfString:@"#ext-x-key:"].location != NSNotFound) return TLEncrypted;
-    if ([lower rangeOfString:@"#ext-x-map:"].location != NSNotFound ||
-        [lower rangeOfString:@".m4s"].location != NSNotFound ||
-        [lower rangeOfString:@".mp4"].location != NSNotFound ||
-        [lower rangeOfString:@".m4a"].location != NSNotFound ||
-        [lower rangeOfString:@"/mime/video%2fmp4"].location != NSNotFound ||
-        [lower rangeOfString:@"/mime/audio%2fmp4"].location != NSNotFound ||
-        [lower rangeOfString:@"/mime/video/mp4"].location != NSNotFound ||
-        [lower rangeOfString:@"/mime/audio/mp4"].location != NSNotFound) return TLMP4;
-    return TLBadPlaylist;
-}
-
-static NSArray *loadPlaylist(NSURL *url, NSString *agent, BOOL audio, int *failure) {
-    NSDictionary *fields = [NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"];
-    TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
-    NSData *body = [http dataWithLimit:1024*1024];
-    if (!body) {
-        *failure = http.status == 200 ? TLTruncated : audio ? TLAudioHTTP : TLVideoHTTP;
-        TLImportantLog(@"HLS %@ playlist HTTP=%d result=%s", audio ? @"audio" : @"video", http.status, TLPairResult(*failure));
-        return nil;
-    }
-    NSString *text = [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] autorelease];
-    if (!text) {
-        *failure = TLBadPlaylist;
-        return nil;
-    }
-    return [NSArray arrayWithObjects:text, http.url, nil];
-}
-
-static NSString *pairPlaylists(NSArray *video, NSArray *audio, NSMutableDictionary *segments) {
-    return TLPairPlaylist([video objectAtIndex:0], [video objectAtIndex:1],
-                          [audio objectAtIndex:0], [audio objectAtIndex:1], @"", segments);
-}
-
-NSString *TLFetchPair(TLStream *stream, NSMutableDictionary *segments) {
-    int failure = 0;
-    NSArray *video = loadPlaylist(stream.url, stream.agent, NO, &failure);
-    if (!video) return nil;
-    NSArray *audio = loadPlaylist(stream.audio, stream.agent, YES, &failure);
-    return audio ? pairPlaylists(video, audio, segments) : nil;
-}
-
 typedef struct {
     TLHTTP *http;
     TLJob *job;
@@ -80,6 +35,7 @@ static int readBytes(void *input, void *bytes, int length) {
 
 static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined) {
     if ([job cancelled]) return TLTruncated;
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent",
                             @"bytes=0-32767", @"Range", nil];
     TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
@@ -94,16 +50,11 @@ static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL au
     if (![job cancelled]) {
         if (!audio && result > 0)
             TLImportantLog(@"HLS video clock PID=%d initial=%s", clockPID, clockSource);
-        TLImportantLog(@"HLS %@ probe HTTP=%d container=%s bytes=%d result=%s",
-            audio ? @"audio" : @"video", http.status, reader.container, reader.count,
+        TLImportantLog(@"HLS %@ probe HTTP=%d container=%s bytes=%d elapsed=%ldms result=%s",
+            audio ? @"audio" : @"video", http.status, reader.container, reader.count, TLMillisSince(start),
             result > 0 && !audio ? "H264 TS" : TLPairResult(result));
     }
     return result;
-}
-
-int TLProbeCombined(NSURL *url, NSString *agent, TLJob *job) {
-    int64_t time = 0;
-    return probe(url, agent, job, &time, NO, YES);
 }
 
 int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWriteBytes writeBytes, void *destination) {
@@ -128,47 +79,112 @@ int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWri
     return result;
 }
 
-static id firstSegment(NSString *playlist, NSDictionary *segments) {
-    for (NSString *line in [playlist componentsSeparatedByString:@"\n"])
-        if ([line hasSuffix:@".ts"]) return [segments objectForKey:line];
-    return nil;
+typedef struct {
+    TLHTTP *http;
+    TLJob *job;
+    int bytes;
+    long readTime;
+} PlaylistReader;
+
+static int readPlaylist(void *input, void *bytes, int length) {
+    PlaylistReader *reader = input;
+    if ([reader->job cancelled]) return -1;
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    int n = [reader->http read:bytes length:length];
+    reader->readTime += TLMillisSince(start);
+    if (n > 0) reader->bytes += n;
+    return n;
 }
 
-int TLProbePair(TLStream *stream, TLJob *job, NSMutableDictionary *audioCache) {
-    int result = 0;
-    NSArray *video = loadPlaylist(stream.url, stream.agent, NO, &result);
-    if (!video || [job cancelled]) return result;
-    NSMutableDictionary *segments = [NSMutableDictionary dictionary];
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSString *text = TLRewrite([video objectAtIndex:0], [video objectAtIndex:1], @"", segments, NO);
-    NSURL *first = [firstSegment(text, segments) retain];
-    [pool drain];
-    [first autorelease];
-    if (!first) return TLPlaylistFailure([video objectAtIndex:0]);
-    int64_t time = 0;
-    result = probe(first, stream.agent, job, &time, NO, NO);
-    if (result < 0 || [job cancelled]) return result;
+static TLPlaylist *loadPlaylist(NSURL *url, NSString *agent, TLJob *job, BOOL audio, int *failure) {
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    NSDictionary *fields = [NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"];
+    TLHTTP *http = [TLHTTP playlist:url headers:fields];
+    if (http.status != 200) {
+        *failure = audio ? TLAudioHTTP : TLVideoHTTP;
+        TLImportantLog(@"HLS %@ playlist HTTP=%d", audio ? @"audio" : @"video", http.status);
+        return nil;
+    }
+    PlaylistReader reader = {http, job, 0, 0};
+    long headers = TLMillisSince(start);
+    TLPlaylist *list = [TLPlaylist read:readPlaylist input:&reader base:http.url failure:failure];
+    TLImportantLog(@"HLS %@ playlist bytes=%d segments=%lu download=%ldms parse=%ldms result=%s",
+                   audio ? @"audio" : @"video", reader.bytes, (unsigned long)list.count,
+                   headers+reader.readTime, MAX(0L, TLMillisSince(start)-headers-reader.readTime),
+                   list ? "ok" : TLPairResult(*failure));
+    return list;
+}
 
-    NSArray *audio = [audioCache objectForKey:stream.audio];
-    if (!audio) {
-        audio = loadPlaylist(stream.audio, stream.agent, YES, &result);
-        if (!audio || [job cancelled]) return result;
-        if ([(NSString *)[audio objectAtIndex:0] rangeOfString:@"#EXT-X-ENDLIST"].location != NSNotFound)
-            [audioCache setObject:audio forKey:stream.audio];
-    }
-    [segments removeAllObjects];
-    text = pairPlaylists(video, audio, segments);
-    NSArray *pair = firstSegment(text, segments);
-    if (!pair) return TLPlaylistFailure([audio objectAtIndex:0]);
-    // A live audio window can start later than the video window.
-    if (![first isEqual:[pair objectAtIndex:0]]) {
-        result = probe([pair objectAtIndex:0], stream.agent, job, &time, NO, NO);
-        if (result < 0 || [job cancelled]) return result;
-    }
-    result = probe([pair objectAtIndex:1], stream.agent, job, &time, YES, NO);
-    if (result <= 0 || [job cancelled]) return result;
-    stream.initialPlaylist = text;
-    stream.initialSegments = segments;
-    stream.format = [stream.format stringByAppendingString:@" (combined)"];
+@interface TLAudioPlaylist : NSObject {
+    NSCondition *condition;
+    TLPlaylist *result;
+    int failure;
+    BOOL finished;
+}
+- (TLPlaylist *)waitForResult:(int *)status;
+@end
+
+@implementation TLAudioPlaylist
+- (id)init {
+    if ((self = [super init])) condition = [[NSCondition alloc] init];
+    return self;
+}
+- (void)dealloc {
+    [condition release];
+    [result release];
+    [super dealloc];
+}
+- (void)download:(NSArray *)parameters {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    TLJob *job = [parameters count] == 3 ? [parameters lastObject] : nil;
+    [TLHTTP setCurrentJob:job];
+    result = [loadPlaylist([parameters objectAtIndex:0], [parameters objectAtIndex:1], job, YES, &failure) retain];
+    [TLHTTP setCurrentJob:nil];
+    [condition lock];
+    finished = YES;
+    [condition signal];
+    [condition unlock];
+    [pool drain];
+}
+- (TLPlaylist *)waitForResult:(int *)status {
+    [condition lock];
+    while (!finished) [condition wait];
+    *status = failure;
+    [condition unlock];
     return result;
+}
+@end
+
+int TLLoadPlaylists(TLStream *stream, TLJob *job) {
+    int status = 0, audioStatus = 0;
+    BOOL paired = stream.legacy && stream.audio;
+    TLAudioPlaylist *worker = nil;
+    if (stream.audio) {
+        worker = [[[TLAudioPlaylist alloc] init] autorelease];
+        NSArray *parameters = [NSArray arrayWithObjects:stream.audio, stream.agent, job, nil];
+        [NSThread detachNewThreadSelector:@selector(download:) toTarget:worker withObject:parameters];
+    }
+    TLPlaylist *video = loadPlaylist(stream.url, stream.agent, job, NO, &status);
+    TLPlaylist *audio = [worker waitForResult:&audioStatus];
+    if (!video) return status;
+    if (worker && !audio) return audioStatus;
+    if ([job cancelled]) return TLTruncated;
+    if (![video renderWithAudio:paired ? audio : nil prefix:paired ? @"" : @"v" legacy:stream.legacy])
+        return TLBadPlaylist;
+    if (paired && ![audio storeIndex]) return TLBadPlaylist;
+    if (audio && !paired && ![audio renderWithAudio:nil prefix:@"a" legacy:NO]) return TLBadPlaylist;
+    if (job && (stream.legacy || stream.needsTrackProbe)) {
+        int64_t time = 0;
+        status = probe([video URLForSequence:video.sequence], stream.agent, job, &time, NO, !paired);
+        if (status <= 0) return status;
+        if (paired) {
+            status = probe([audio URLForSequence:video.ended ? audio.sequence : video.sequence],
+                           stream.agent, job, &time, YES, NO);
+            if (status <= 0) return status;
+            stream.format = [stream.format stringByAppendingString:@" (combined)"];
+        }
+    }
+    stream.videoList = video;
+    stream.audioList = audio;
+    return 1;
 }

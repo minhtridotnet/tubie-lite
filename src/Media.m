@@ -6,7 +6,7 @@
 @implementation TLStream
 @synthesize url, audio, client, agent, format, variant, expires;
 @synthesize legacy, needsTrackProbe;
-@synthesize alternatives, initialPlaylist, initialSegments;
+@synthesize alternatives, videoList, audioList;
 - (void)dealloc {
     [url release];
     [audio release];
@@ -15,8 +15,8 @@
     [format release];
     [variant release];
     [alternatives release];
-    [initialPlaylist release];
-    [initialSegments release];
+    [videoList release];
+    [audioList release];
     [super dealloc];
 }
 @end
@@ -53,6 +53,10 @@ static BOOL compatible(NSString *codecs, BOOL external) {
         else return NO;
     }
     return video && audio;
+}
+
+BOOL TLTVRejected(BOOL rejected, int status) {
+    return rejected || status == 403;
 }
 
 TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed) {
@@ -214,129 +218,6 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
 
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length) {
     return TLInspectTracks(bytes, length);
-}
-
-NSString *TLRewrite(NSString *text, NSURL *base, NSString *prefix, NSMutableDictionary *segments, BOOL legacy) {
-    if (![text hasPrefix:@"#EXTM3U"]) return nil;
-    NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSMutableArray *entries = [NSMutableArray array];
-    NSMutableString *header = [NSMutableString stringWithString:@"#EXTM3U\n"];
-    NSMutableString *tags = [NSMutableString string];
-    long long sequence = 0, discontinuity = 0;
-    int target = 0;
-    BOOL ended = NO;
-    for (NSString *line in lines) {
-        if (![line length] || [line isEqualToString:@"#EXTM3U"]) continue;
-        if ([line hasPrefix:@"#EXT-X-MAP"] || [line hasPrefix:@"#EXT-X-KEY"] ||
-            [line hasPrefix:@"#EXT-X-BYTERANGE"] || [line hasPrefix:@"#EXT-X-STREAM-INF"] ||
-            [line hasPrefix:@"#EXT-X-PART"] || [line hasPrefix:@"#EXT-X-SKIP"]) return nil;
-        if ([line hasPrefix:@"#EXT-X-MEDIA-SEQUENCE:"]) sequence = [[line substringFromIndex:22] longLongValue];
-        else if ([line hasPrefix:@"#EXT-X-DISCONTINUITY-SEQUENCE:"]) discontinuity = [[line substringFromIndex:30] longLongValue];
-        else if ([line isEqualToString:@"#EXT-X-ENDLIST"]) ended = YES;
-        else if (legacy && [line hasPrefix:@"#EXT-X-TARGETDURATION:"])
-            target = MAX(target, [[line substringFromIndex:22] intValue]);
-        else if (legacy && [line hasPrefix:@"#EXTINF:"]) {
-            double seconds = [[line substringFromIndex:8] doubleValue];
-            if (!isfinite(seconds) || seconds <= 0 || seconds > 86400) return nil;
-            int duration = MAX(1, (int)floor(seconds + 0.5));
-            target = MAX(target, duration);
-            [tags appendFormat:@"#EXTINF:%d,\n", duration];
-        } else if (legacy && ![line isEqualToString:@"#EXT-X-DISCONTINUITY"] && [line hasPrefix:@"#"]) continue;
-        else if ([line hasPrefix:@"#EXT-X-TARGETDURATION:"] || [line hasPrefix:@"#EXT-X-VERSION:"] ||
-                 [line hasPrefix:@"#EXT-X-PLAYLIST-TYPE:"]) [header appendFormat:@"%@\n", line];
-        else if ([line hasPrefix:@"#EXTINF:"] || [line hasPrefix:@"#EXT-X-PROGRAM-DATE-TIME:"] ||
-                 [line isEqualToString:@"#EXT-X-DISCONTINUITY"]) [tags appendFormat:@"%@\n", line];
-        else if (![line hasPrefix:@"#"]) {
-            NSURL *url = resolve(line, base);
-            NSString *path = [[url path] lowercaseString];
-            if (!url || [path rangeOfString:@".m4s"].location != NSNotFound || [path hasSuffix:@".mp4"] ||
-                [path hasSuffix:@".m4a"] || [path rangeOfString:@"/mime/audio%2fmp4"].location != NSNotFound ||
-                [path rangeOfString:@"/mime/audio/mp4"].location != NSNotFound ||
-                [path rangeOfString:@"/mime/video%2fmp4"].location != NSNotFound ||
-                [path rangeOfString:@"/mime/video/mp4"].location != NSNotFound ||
-                [tags rangeOfString:@"#EXTINF:"].location == NSNotFound) return nil;
-            [entries addObject:[NSArray arrayWithObjects:[[tags copy] autorelease], url, nil]];
-            [tags setString:@""];
-        }
-    }
-    if (![entries count] || sequence < 0 || sequence > 0x7fffffffffffffffLL - (long long)[entries count] ||
-        discontinuity < 0 || discontinuity > 0x7fffffffffffffffLL - (long long)[entries count]) return nil;
-    NSUInteger skip = !ended && [entries count] > 8 ? [entries count]-8 : 0;
-    for (NSUInteger i = 0; i < skip; i++) {
-        NSString *entry = [[entries objectAtIndex:i] objectAtIndex:0];
-        if ([entry rangeOfString:@"#EXT-X-DISCONTINUITY\n"].location != NSNotFound) discontinuity++;
-    }
-    if (legacy) [header appendFormat:@"#EXT-X-TARGETDURATION:%d\n", target];
-    [header appendFormat:@"#EXT-X-MEDIA-SEQUENCE:%lld\n", sequence + (long long)skip];
-    if (!legacy && discontinuity) [header appendFormat:@"#EXT-X-DISCONTINUITY-SEQUENCE:%lld\n", discontinuity];
-    for (NSUInteger i = skip; i < [entries count]; i++) {
-        NSArray *entry = [entries objectAtIndex:i];
-        NSString *key = [NSString stringWithFormat:@"%@%lld.ts", prefix, sequence + (long long)i];
-        [segments setObject:[entry objectAtIndex:1] forKey:key];
-        [header appendFormat:@"%@%@\n", [entry objectAtIndex:0], key];
-    }
-    if (ended) [header appendString:@"#EXT-X-ENDLIST\n"];
-    return header;
-}
-
-// Keep fractional durations for alignment. Only round when writing the legacy playlist.
-static NSArray *timeline(NSString *playlist, NSURL *base, NSMutableDictionary *urls, BOOL *ended) {
-    NSString *text = TLRewrite(playlist, base, @"", urls, NO);
-    if (!text) return nil;
-    *ended = [text hasSuffix:@"#EXT-X-ENDLIST\n"];
-    NSMutableArray *entries = [NSMutableArray array];
-    double duration = 0;
-    BOOL discontinuity = NO;
-    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-        if ([line hasPrefix:@"#EXTINF:"]) duration = [[line substringFromIndex:8] doubleValue];
-        if ([line isEqualToString:@"#EXT-X-DISCONTINUITY"]) discontinuity = YES;
-        if (![line hasSuffix:@".ts"]) continue;
-        if (!isfinite(duration) || duration <= 0 || duration > 86400) return nil;
-        [entries addObject:[NSArray arrayWithObjects:line, [NSNumber numberWithDouble:duration],
-                            [NSNumber numberWithBool:discontinuity], nil]];
-        duration = 0;
-        discontinuity = NO;
-    }
-    return entries;
-}
-
-NSString *TLPairPlaylist(NSString *video, NSURL *videoBase, NSString *audio, NSURL *audioBase,
-                         NSString *prefix, NSMutableDictionary *segments) {
-    BOOL videoEnd = NO, audioEnd = NO;
-    NSMutableDictionary *videoURLs = [NSMutableDictionary dictionary], *audioURLs = [NSMutableDictionary dictionary];
-    NSArray *v = timeline(video, videoBase, videoURLs, &videoEnd);
-    NSArray *a = timeline(audio, audioBase, audioURLs, &audioEnd);
-    if (![v count] || ![a count] || videoEnd != audioEnd) return nil;
-    long long firstV = [[[v objectAtIndex:0] objectAtIndex:0] longLongValue];
-    long long firstA = [[[a objectAtIndex:0] objectAtIndex:0] longLongValue];
-    long long start = MAX(firstV, firstA);
-    if (videoEnd && [v count] != [a count]) return nil;
-    if (!videoEnd && (start-firstV >= (long long)[v count] || start-firstA >= (long long)[a count])) return nil;
-    NSUInteger vi = videoEnd ? 0 : (NSUInteger)(start-firstV);
-    NSUInteger ai = videoEnd ? 0 : (NSUInteger)(start-firstA);
-    NSUInteger count = MIN([v count]-vi, [a count]-ai);
-    NSMutableString *body = [NSMutableString string];
-    int target = 1;
-    double drift = 0;
-    for (NSUInteger i = 0; i < count; i++) {
-        NSArray *left = [v objectAtIndex:vi+i], *right = [a objectAtIndex:ai+i];
-        double duration = [[left objectAtIndex:1] doubleValue];
-        if (![[left objectAtIndex:2] isEqual:[right objectAtIndex:2]]) return nil;
-        if ([[left objectAtIndex:2] boolValue]) {
-            [body appendString:@"#EXT-X-DISCONTINUITY\n"];
-            drift = 0;
-        }
-        drift += duration - [[right objectAtIndex:1] doubleValue];
-        if (fabs(drift) > 0.5) return nil;
-        int seconds = MAX(1, (int)floor(duration+0.5));
-        target = MAX(target, seconds);
-        NSString *key = [prefix stringByAppendingString:[left objectAtIndex:0]];
-        [segments setObject:[NSArray arrayWithObjects:[videoURLs objectForKey:[left objectAtIndex:0]],
-                            [audioURLs objectForKey:[right objectAtIndex:0]], nil] forKey:key];
-        [body appendFormat:@"#EXTINF:%d,\n%@\n", seconds, key];
-    }
-    return [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:%lld\n%@%@",
-            target, videoEnd ? firstV : start, body, videoEnd ? @"#EXT-X-ENDLIST\n" : @""];
 }
 
 BOOL TLValidRange(NSString *range) {

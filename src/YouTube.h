@@ -33,6 +33,7 @@ typedef enum {
 @end
 
 NSArray *TLReadComments(TLJSON *json);
+NSArray *TLRecentSearches(NSArray *previous, NSString *term);
 BOOL TLVideoID(NSString *value);
 typedef enum { TLAllVideos, TLShortsOnly, TLHomeVideos } TLVideoFilter;
 NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter);

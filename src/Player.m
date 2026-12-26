@@ -130,7 +130,7 @@ static BOOL activateAudio(void) {
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(finished:) name:MPMoviePlayerPlaybackDidFinishNotification object:movie];
     inlinePlayer = [movie respondsToSelector:@selector(view)];
-    TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
+    TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client ?: @"pending", stream.format ?: @"pending", inlinePlayer);
     if (inlinePlayer) {
         movie.controlStyle = MPMovieControlStyleNone;
         movie.view.frame = self.bounds;
@@ -173,11 +173,17 @@ static BOOL activateAudio(void) {
         }
         [self setNeedsLayout];
         [self showControls];
-        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
+        if (!source || [[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
     } else {
         [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
     [movie play];
+    return YES;
+}
+
+- (BOOL)publish:(TLStream *)source {
+    if (!movie || stream || ![proxy publish:source]) return NO;
+    stream = [source retain];
     return YES;
 }
 
@@ -188,7 +194,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)markReady {
-    if (ready || !movie) return;
+    if (ready || !movie || !stream) return;
     ready = YES;
     TLImportantLog(@"player ready elapsed=%ldms", TLMillisSince(started));
     [delegate playbackReady];
@@ -217,12 +223,14 @@ static NSError *playbackError(NSNotification *note) {
     // Older fullscreen players omit the reason. An unrequested final VOD segment
     // distinguishes an early exit from a natural end even after successful preload.
     if (!reason && outcome == TLCompleted && [proxy endedEarly]) outcome = TLDismissed;
+    if (!stream && !reason && !explicitError && ![proxy failed]) outcome = TLDismissed;
     TLImportantLog(@"player finished reason=%d outcome=%@ domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
           reason ? [reason intValue] : -1, outcome == TLCompleted ? @"completed" : outcome == TLDismissed ? @"dismissed" : @"error",
           [failure domain] ?: @"none", (long)[failure code],
           ready, TLMillisSince(started), [proxy statistics]);
+    id<TLPlayerDelegate> target = delegate;
     [self stop];
-    [delegate playbackEnded:outcome];
+    [target playbackEnded:outcome];
 }
 
 - (void)stateChanged:(NSNotification *)note {
@@ -311,6 +319,12 @@ static NSError *playbackError(NSNotification *note) {
     stats.hidden = NO;
     [self showControls];
     TLImportantLog(@"player native fullscreen exited");
+    [delegate restorePortrait];
+    if (!stream) {
+        id<TLPlayerDelegate> target = delegate;
+        [self stop];
+        [target playbackEnded:TLDismissed];
+    }
 }
 
 - (void)toggleFullscreen {
@@ -370,11 +384,13 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)stop {
+    BOOL restore = [self usingSystemFullscreen];
     if (movie) TLImportantLog(@"player stop ready=%d proxy=%@", ready, [proxy statistics]);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [timer invalidate];
     timer = nil;
+    [proxy stop];
     if (fullscreen && home) [self toggleFullscreen];
     else if (fullscreen) [movie setFullscreen:NO animated:NO];
     fullscreen = NO;
@@ -387,8 +403,7 @@ static NSError *playbackError(NSNotification *note) {
         TLImportantLog(@"audio deactivate=%ld", (long)result);
         audioActive = NO;
     }
-    if (proxy && !lastStats) lastStats = [[self statistics] copy];
-    [proxy stop];
+    if (proxy && stream && !lastStats) lastStats = [[self statistics] copy];
     [proxy release];
     proxy = nil;
     [stream release];
@@ -405,6 +420,8 @@ static NSError *playbackError(NSNotification *note) {
     slider = nil;
     timeLabel = nil;
     seeking = NO;
+    if (restore) [delegate restorePortrait];
+    delegate = nil;
 }
 
 - (void)dealloc {

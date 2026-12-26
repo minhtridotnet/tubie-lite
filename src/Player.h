@@ -4,6 +4,7 @@
 
 @protocol TLPlayerDelegate <NSObject>
 - (void)playbackReady;
+- (void)restorePortrait;
 - (void)playbackEnded:(TLPlaybackOutcome)outcome;
 @end
 
@@ -24,6 +25,7 @@
     NSTimeInterval started;
 }
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
+- (BOOL)publish:(TLStream *)source;
 - (void)stop;
 - (void)clearConnections;
 - (void)showStats;

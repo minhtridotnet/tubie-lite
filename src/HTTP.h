@@ -6,6 +6,8 @@
 
 #import "ConnectionPool.h"
 
+@class TLJob;
+
 @interface TLHTTP : NSObject <TLConnection> {
     mbedtls_net_context socket;
     mbedtls_ssl_context ssl;
@@ -15,7 +17,7 @@
     unsigned char buffer[4096];
     int cursor, available, status;
     long long remaining, chunk;
-    BOOL chunked, keepAlive;
+    BOOL chunked, keepAlive, timedOut;
     NSDictionary *headers;
     NSURL *url;
 }
@@ -26,6 +28,9 @@
 + (NSData *)fetch:(NSURL *)url headers:(NSDictionary *)headers body:(NSData *)body limit:(NSUInteger)limit;
 + (TLHTTP *)segment:(NSURL *)url headers:(NSDictionary *)headers pool:(TLConnectionPool *)pool;
 - (void)recycle:(TLConnectionPool *)pool;
++ (void)setCurrentJob:(TLJob *)job;
++ (TLHTTP *)playlist:(NSURL *)url headers:(NSDictionary *)headers;
++ (NSData *)fetch:(NSURL *)url headers:(NSDictionary *)headers body:(NSData *)body limit:(NSUInteger)limit status:(int *)status;
 + (void)clearIdleConnections;
 + (NSUInteger)rootCertificateCount;
 - (int)read:(void *)bytes length:(int)length;
