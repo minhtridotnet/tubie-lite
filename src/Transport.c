@@ -451,6 +451,7 @@ static int generateClock(Track *track, Output *out) {
                                     base >> 25, base >> 17, base >> 9, base >> 1,
                                     ((base & 1) << 7) | 0x7e, 0};
     memset(packet+12, 0xff, Packet-12);
+    if (!track->generatedClock && track->diagnostic) track->diagnostic->firstGeneratedPCR = time;
     track->generatedClock = 1;
     track->lastClock = time;
     return emit(out, packet);
@@ -547,10 +548,15 @@ int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteByt
         state->frames = 0;
         state->adjustment = 0;
         state->firstAudio = 0;
+        state->firstVideoPTS = state->firstVideoDTS = state->firstGeneratedPCR = -1;
         if (!continuous) state->nextAudio = 0;
     }
     int result = prepareVideo(&v, 0);
     if (result < 0) return result;
+    if (state) {
+        state->firstVideoPTS = v.time;
+        state->firstVideoDTS = v.decodeTime;
+    }
     result = prepareAudio(&a, v.time);
     if (result < 0 || !writeBytes) return result;
     if (state) state->firstAudio = a.time;

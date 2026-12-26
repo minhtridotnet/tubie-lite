@@ -152,6 +152,7 @@ class Continuity(c.Structure):
         ("remainder", c.c_uint), ("frames", c.c_uint), ("packet_error", c.c_char_p),
         ("pid", c.c_int), ("adaptation", c.c_int), ("payload_offset", c.c_int),
         ("video_pid", c.c_int), ("audio_pid", c.c_int), ("packet_flags", c.c_int),
+        ("first_video_pts", c.c_int64), ("first_video_dts", c.c_int64), ("first_generated_pcr", c.c_int64),
     ]
 
 
@@ -257,10 +258,13 @@ def run(library, directory):
     state = Continuity()
     first = mux(video, sound, 2, state=state, sequence=9)
     assert state.valid and state.frames == len(list(audio_timestamps(first)))
+    assert state.first_video_pts == state.first_video_dts == 126000
+    assert state.first_generated_pcr == -1
     next_pts = state.next_audio
     second_video = video_without_clock(video, next_pts)
     second = mux(second_video, packed_audio(frames, next_pts+1), 2, state=state, sequence=10)
     assert state.adjustment == -1 and next(audio_timestamps(second)) == next_pts
+    assert state.first_video_pts == state.first_video_dts == state.first_generated_pcr == next_pts
     check_packets(first + second)
     assert second[3] & 15 == 1
     assert first[2*188+5] & 128 and not second[2*188+5] & 128

@@ -5,12 +5,13 @@
 
 @implementation TLStream
 @synthesize url, audio, client, agent, format, variant, duration, expires;
-@synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat;
+@synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat, height, codecs, frameRate;
 @synthesize alternatives, videoList, audioList;
 - (void)dealloc {
     [url release];
     [audio release];
     [client release];
+    [codecs release];
     [agent release];
     [format release];
     [variant release];
@@ -63,7 +64,8 @@ TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentM
     if (reason == 0) return TLCompleted;
     // The pre-3.2 notification has no finish reason.
     if (ready && sentMedia) return TLCompleted;
-    return proxyFailed || !sentMedia ? TLPlaybackError : TLDismissed;
+    if (proxyFailed || ready) return TLPlaybackError;
+    return TLPreloadExit;
 }
 
 NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic) {
@@ -199,6 +201,9 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
         stream.audio = sound;
         stream.legacy = legacy;
         stream.needsTrackProbe = probe;
+        stream.height = height;
+        stream.codecs = codecs;
+        stream.frameRate = [[a objectForKey:@"FRAME-RATE"] doubleValue];
         stream.format = [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
         stream.variant = [NSString stringWithFormat:@"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%@,CODECS=\"%@\"%@",
                           MAX(1, [[a objectForKey:@"BANDWIDTH"] intValue]), [a objectForKey:@"RESOLUTION"],
@@ -211,6 +216,22 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
                               [NSNumber numberWithInt:score], @"score", nil] atIndex:index];
     }
     return [variants valueForKey:@"stream"];
+}
+
+NSArray *TLLowerVariants(TLStream *selected) {
+    NSMutableArray *lower = [NSMutableArray array];
+    for (TLStream *candidate in selected.alternatives) {
+        if (candidate.height < 144 || candidate.height >= selected.height) continue;
+        BOOL sameClient = [candidate.client isEqualToString:selected.client];
+        NSUInteger index = 0;
+        for (TLStream *other in lower) {
+            if (other.height < candidate.height) break;
+            if (other.height == candidate.height && sameClient && ![other.client isEqualToString:selected.client]) break;
+            index++;
+        }
+        [lower insertObject:candidate atIndex:index];
+    }
+    return lower;
 }
 
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length) {

@@ -64,6 +64,11 @@ static void checkPlayback(void) {
     assert(TLFinishOutcome(1, NO, YES, YES, NO) == TLPlaybackError);
     assert(TLFinishOutcome(-1, YES, YES, YES, NO) == TLPlaybackError);
     assert(TLFinishOutcome(-1, NO, NO, NO, YES) == TLPlaybackError);
+    assert(TLFinishOutcome(-1, NO, NO, YES, NO) == TLPreloadExit);
+    assert(TLFinishOutcome(-1, NO, NO, NO, NO) == TLPreloadExit);
+    assert(TLFinishOutcome(-1, NO, YES, NO, NO) == TLPlaybackError);
+    assert(TLFinishOutcome(-1, NO, NO, YES, YES) == TLPlaybackError);
+    assert(TLFinishOutcome(2, NO, NO, YES, NO) == TLDismissed);
     NSData *header = [NSData dataWithBytes:"\0\0\0\x18" "ftypisom" length:12];
     assert(!TLMP4ProbeFailure(206, @"bytes 0-11/40000", header));
     assert(TLMP4ProbeFailure(206, @"bytes 0-1023/40000", header));
@@ -357,6 +362,18 @@ int main(void) {
     TLStream *one = [variants objectAtIndex:0], *two = [variants objectAtIndex:1];
     assert(one.legacy && !one.audio && !one.needsTrackProbe && two.needsTrackProbe);
     assert([[variants lastObject] audio]);
+    TLStream *selected = [variants lastObject];
+    selected.client = @"VISIONOS";
+    one.client = @"IOS_PRODUCER";
+    two.client = @"VISIONOS";
+    TLStream *same = [TLVariants(combined, base, YES) objectAtIndex:0];
+    same.client = selected.client;
+    TLStream *equal = [TLVariants(master, base, YES) lastObject];
+    selected.alternatives = [NSArray arrayWithObjects:two, one, equal, same, nil];
+    NSArray *lower = TLLowerVariants(selected);
+    assert([lower count] == 3 && [lower objectAtIndex:0] == same &&
+           [lower objectAtIndex:1] == one && [lower objectAtIndex:2] == two);
+    assert(![TLLowerVariants(two) count]);
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
     assert(TLSeekTime(20, 60, -15) == 5 && TLSeekTime(0, 0, 10) < 0);
     unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,
@@ -388,6 +405,8 @@ int main(void) {
     NSString *output = [[[NSString alloc] initWithData:window.body encoding:NSUTF8StringEncoding] autorelease];
     assert([output rangeOfString:@"#EXT-X-DISCONTINUITY-SEQUENCE:1"].location != NSNotFound);
     assert([[[window URLForSequence:54] path] isEqualToString:@"/4.ts"]);
+    assert([window durationAt:54] == 5 && [window durationAt:53] == 0);
+    assert([single durationAt:0] == 4.75);
     [live appendString:@"#EXT-X-ENDLIST\n"];
     assert(parsePlaylist(live, base).count == 12);
     assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base));

@@ -160,7 +160,7 @@ typedef struct {
     int fd;
     BOOL started;
     FILE *temporary;
-    long long length;
+    long long length, delivered;
 } PairOutput;
 
 static FILE *rangeFile(void) {
@@ -192,6 +192,7 @@ static FILE *rangeFile(void) {
         if (!sendText(output->fd, @"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: video/MP2T\r\n\r\n")) return 0;
     }
     if (!sendAll(output->fd, data, count)) return 0;
+    output->delivered += count;
     @synchronized(self) { bytes += count; }
     return 1;
 }
@@ -217,6 +218,7 @@ static int sendPair(void *context, const void *data, int count) {
         size_t count = fread(buffer, 1, (size_t)MIN(length, 4096LL), output->temporary);
         if (!count || !sendAll(output->fd, buffer, (int)count)) return;
         length -= count;
+        output->delivered += count;
         @synchronized(self) { bytes += count; }
     }
 }
@@ -234,7 +236,7 @@ static int sendPair(void *context, const void *data, int count) {
             return;
         }
     }
-    PairOutput output = {self, fd, NO, NULL, 0};
+    PairOutput output = {self, fd, NO, NULL, 0, 0};
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     if (range) output.temporary = rangeFile();
     TLContinuity local = {0};
@@ -250,7 +252,8 @@ static int sendPair(void *context, const void *data, int count) {
         if (result == TLVideoHTTP || result == TLAudioHTTP) TLImportantLog(@"HLS segment failed: %s", TLPairResult(result));
         if (!output.started) [self fail:fd code:502];
         else @synchronized(self) { failed = YES; }
-    } else TLLog(@"HLS segment result=%s", TLPairResult(result));
+    }
+    TLLog(@"HLS segment sequence=%lld delivered=%lld result=%s", sequence, output.delivered, TLPairResult(result));
 }
 
 - (NSData *)playlistBody:(BOOL)audio {
@@ -341,6 +344,9 @@ static int sendPair(void *context, const void *data, int count) {
         url = [(audio ? audioList : videoList) URLForSequence:sequence];
         NSArray *pair = nil;
         BOOL discontinuity = [videoList discontinuityAt:sequence];
+        if (TLLogEnabled(NO))
+            TLLog(@"HLS request sequence=%lld duration=%.3f discontinuity=%d", sequence,
+                  [(audio ? audioList : videoList) durationAt:sequence], discontinuity);
         if (paired && url) {
             long long sound = videoList.ended ? audioList.sequence + (sequence-videoList.sequence) : sequence;
             NSURL *track = [audioList URLForSequence:sound];

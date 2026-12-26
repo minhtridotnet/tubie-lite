@@ -2,6 +2,8 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import "Proxy.h"
 
+typedef enum { TLPlayIcon, TLPauseIcon, TLExpandIcon, TLCollapseIcon, TLCloseIcon } TLControlIcon;
+UIImage *TLPlaybackIcon(TLControlIcon icon);
 BOOL TLBackgroundSupported(void);
 BOOL TLBackgroundEnabled(void);
 

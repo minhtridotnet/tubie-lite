@@ -190,6 +190,11 @@ int TLPlaylistFailure(NSString *text) {
     return YES;
 }
 
+- (double)durationAt:(long long)number {
+    Segment item;
+    return [self segment:&item at:number] ? item.seconds : 0;
+}
+
 - (BOOL)discontinuityAt:(long long)number {
     Segment item;
     return ![self segment:&item at:number] || item.discontinuity;

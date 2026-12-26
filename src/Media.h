@@ -7,7 +7,9 @@
     NSString *client, *agent, *format, *variant, *duration;
     NSTimeInterval expires;
     BOOL legacy, needsTrackProbe, backgroundAudio;
-    int audioFormat;
+    int audioFormat, height;
+    NSString *codecs;
+    double frameRate;
     NSArray *alternatives;
     TLPlaylist *videoList, *audioList;
 }
@@ -15,7 +17,9 @@
 @property(nonatomic,copy) NSString *client, *agent, *format, *variant, *duration;
 @property(nonatomic,assign) NSTimeInterval expires;
 @property(nonatomic,assign) BOOL legacy, needsTrackProbe, backgroundAudio;
-@property(nonatomic,assign) int audioFormat;
+@property(nonatomic,assign) int audioFormat, height;
+@property(nonatomic,copy) NSString *codecs;
+@property(nonatomic,assign) double frameRate;
 @property(nonatomic,retain) NSArray *alternatives;
 @property(nonatomic,retain) TLPlaylist *videoList, *audioList;
 @end
@@ -23,8 +27,9 @@
 NSURL *TLProgressive(TLJSON *json);
 NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic);
 NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix);
-typedef enum { TLCompleted, TLDismissed, TLPlaybackError } TLPlaybackOutcome;
+typedef enum { TLCompleted, TLDismissed, TLPlaybackError, TLPreloadExit } TLPlaybackOutcome;
 TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed);
+NSArray *TLLowerVariants(TLStream *selected);
 NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy);
 enum { TLTrackH264 = 1, TLTrackAAC = 2 };
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length);

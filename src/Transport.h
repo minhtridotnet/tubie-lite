@@ -27,6 +27,7 @@ typedef struct {
     const char *packetError;
     int pid, adaptation, payloadOffset;
     int videoPID, audioPID, packetFlags;
+    int64_t firstVideoPTS, firstVideoDTS, firstGeneratedPCR;
 } TLContinuity;
 
 int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,

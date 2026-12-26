@@ -79,6 +79,9 @@ int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWri
     int last = 0;
     SegmentReader v = {video, nil, 0, "unknown", &last, 0}, a = {audio, nil, 0, "unknown", &last, 1};
     int result = TLCombineSegment(readBytes, &v, &a, writeBytes, destination, state, sequence, discontinuity);
+    TLLog(@"HLS clocks sequence=%lld videoPTS=%lld videoDTS=%lld generatedPCR=%lld",
+          (long long)sequence, (long long)state->firstVideoPTS, (long long)state->firstVideoDTS,
+          (long long)state->firstGeneratedPCR);
     TLLog(@"HLS boundary sequence=%lld audioPTS=%lld nextPTS=%lld frames=%u adjustedTicks=%lld",
           (long long)sequence, (long long)state->firstAudio, (long long)state->nextAudio,
           state->frames, (long long)state->adjustment);

@@ -22,6 +22,7 @@
 - (BOOL)renderWithAudio:(TLPlaylist *)audio prefix:(NSString *)prefix legacy:(BOOL)legacy;
 - (BOOL)renderAudioFormat:(int)format legacy:(BOOL)legacy;
 - (NSURL *)URLForSequence:(long long)number;
+- (double)durationAt:(long long)number;
 - (BOOL)discontinuityAt:(long long)number;
 @end
 

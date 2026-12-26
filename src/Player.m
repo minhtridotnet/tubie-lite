@@ -25,30 +25,37 @@ enum {
 - (void)toggleFullscreen;
 @end
 
-typedef enum { PlayIcon, PauseIcon, ExpandIcon, CollapseIcon } ControlIcon;
-
-static UIImage *controlImage(ControlIcon icon) {
-    static UIImage *images[4];
+UIImage *TLPlaybackIcon(TLControlIcon icon) {
+    static UIImage *images[5];
     if (images[icon]) return images[icon];
     CGSize size = CGSizeMake(20, 20);
     if ([[UIScreen mainScreen] respondsToSelector:@selector(scale)]) UIGraphicsBeginImageContextWithOptions(size, NO, 0);
     else UIGraphicsBeginImageContext(size);
     CGContextRef context = UIGraphicsGetCurrentContext();
     CGContextSetRGBFillColor(context, 1, 1, 1, 1);
-    if (icon == PlayIcon) {
+    if (icon == TLPlayIcon) {
         CGContextMoveToPoint(context, 3, 1);
         CGContextAddLineToPoint(context, 18, 10);
         CGContextAddLineToPoint(context, 3, 19);
         CGContextFillPath(context);
-    } else if (icon == PauseIcon) {
+    } else if (icon == TLPauseIcon) {
         CGContextFillRect(context, CGRectMake(3, 2, 5, 16));
         CGContextFillRect(context, CGRectMake(12, 2, 5, 16));
+    } else if (icon == TLCloseIcon) {
+        CGContextSetRGBStrokeColor(context, 1, 1, 1, 1);
+        CGContextSetLineWidth(context, 2.5);
+        CGContextSetLineCap(context, kCGLineCapRound);
+        CGContextMoveToPoint(context, 5, 5);
+        CGContextAddLineToPoint(context, 15, 15);
+        CGContextMoveToPoint(context, 15, 5);
+        CGContextAddLineToPoint(context, 5, 15);
+        CGContextStrokePath(context);
     } else {
         for (int i = 0; i < 4; i++) {
             CGContextSaveGState(context);
             CGContextTranslateCTM(context, i & 1 ? 20 : 0, i & 2 ? 20 : 0);
             CGContextScaleCTM(context, i & 1 ? -1 : 1, i & 2 ? -1 : 1);
-            if (icon == CollapseIcon) {
+            if (icon == TLCollapseIcon) {
                 CGContextTranslateCTM(context, 10, 10);
                 CGContextScaleCTM(context, -1, -1);
             }
@@ -158,7 +165,7 @@ BOOL TLBackgroundEnabled(void) {
         controls.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
         [self addSubview:controls];
         playButton = [self button:nil action:@selector(togglePlay)];
-        [playButton setImage:controlImage(PlayIcon) forState:UIControlStateNormal];
+        [playButton setImage:TLPlaybackIcon(TLPlayIcon) forState:UIControlStateNormal];
         NSInteger seconds = [[NSUserDefaults standardUserDefaults] integerForKey:@"SkipInterval"];
         back = [self button:[NSString stringWithFormat:@"-%ld", (long)seconds] action:@selector(skip:)];
         forward = [self button:[NSString stringWithFormat:@"+%ld", (long)seconds] action:@selector(skip:)];
@@ -167,7 +174,7 @@ BOOL TLBackgroundEnabled(void) {
         forward.tag = seconds;
         back.enabled = forward.enabled = NO;
         expand = [self button:nil action:@selector(toggleFullscreen)];
-        [expand setImage:controlImage(ExpandIcon) forState:UIControlStateNormal];
+        [expand setImage:TLPlaybackIcon(TLExpandIcon) forState:UIControlStateNormal];
         slider = [[[UISlider alloc] initWithFrame:CGRectZero] autorelease];
         [controls addSubview:slider];
         [slider addTarget:self action:@selector(beginSeek) forControlEvents:UIControlEventTouchDown];
@@ -227,11 +234,18 @@ static NSError *playbackError(NSNotification *note) {
     BOOL explicitError = failure || [[note userInfo] objectForKey:@"error"] != nil;
     TLPlaybackOutcome outcome = TLFinishOutcome(reason ? [reason intValue] : -1, explicitError,
                                                 ready, [proxy sentMedia], [proxy failed]);
+    if (inlinePlayer && outcome == TLPreloadExit)
+        outcome = [proxy sentMedia] ? TLDismissed : TLPlaybackError;
+    TLLog(@"player finish notification keys=%@", [[note userInfo] allKeys]);
     // Older fullscreen players omit the reason. An unrequested final VOD segment
     // distinguishes an early exit from a natural end even after successful preload.
     if (!reason && outcome == TLCompleted && [proxy endedEarly]) outcome = TLDismissed;
+    NSString *status = @"error";
+    if (outcome == TLCompleted) status = @"completed";
+    else if (outcome == TLDismissed) status = @"dismissed";
+    else if (outcome == TLPreloadExit) status = @"preload-exit";
     TLImportantLog(@"player finished reason=%d outcome=%@ domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
-          reason ? [reason intValue] : -1, outcome == TLCompleted ? @"completed" : outcome == TLDismissed ? @"dismissed" : @"error",
+          reason ? [reason intValue] : -1, status,
           [failure domain] ?: @"none", (long)[failure code],
           ready, TLMillisSince(started), [proxy statistics]);
     id<TLPlayerDelegate> target = delegate;
@@ -248,7 +262,7 @@ static NSError *playbackError(NSNotification *note) {
         [self markReady];
     } else if (movie.playbackState == MPMoviePlaybackStatePaused && note) wantsPlayback = NO;
     [delegate playbackStateChanged];
-    [playButton setImage:controlImage(playing ? PauseIcon : PlayIcon) forState:UIControlStateNormal];
+    [playButton setImage:TLPlaybackIcon(playing ? TLPauseIcon : TLPlayIcon) forState:UIControlStateNormal];
     [timer invalidate];
     timer = nil;
     if (playing && self.window) timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
@@ -366,7 +380,7 @@ static NSError *playbackError(NSNotification *note) {
         home = nil;
     }
     fullscreen = !fullscreen;
-    [expand setImage:controlImage(fullscreen ? CollapseIcon : ExpandIcon) forState:UIControlStateNormal];
+    [expand setImage:TLPlaybackIcon(fullscreen ? TLCollapseIcon : TLExpandIcon) forState:UIControlStateNormal];
     [self showControls];
 }
 

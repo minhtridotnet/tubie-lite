@@ -84,7 +84,6 @@ static NSArray *destinations(void) {
     TLPlayer *player;
     UIImageView *poster;
     UISearchBar *search;
-    UIButton *backButton, *actionsButton;
     BOOL searchIncludesShorts;
     UIButton *play;
     TLStream *prepared;
@@ -95,7 +94,7 @@ static NSArray *destinations(void) {
     UIPopoverController *popover;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
     BOOL loop, replay;
-    BOOL showingRecent, retried, hiddenPlayback;
+    BOOL showingRecent, retried, hiddenPlayback, offerLower;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
 - (id)initVideo:(NSDictionary *)item;
@@ -104,6 +103,8 @@ static NSArray *destinations(void) {
 - (void)resetPlayback;
 - (TLPlayer *)player;
 - (NSString *)videoTitle;
+- (NSString *)videoChannel;
+- (UIImage *)videoThumbnail;
 @end
 
 @interface TLApp : NSObject <UIApplicationDelegate> {
@@ -112,7 +113,9 @@ static NSArray *destinations(void) {
     UIViewController *container;
     TLPage *activePage;
     UIView *nowPlaying;
-    UIButton *pauseButton, *returnButton;
+    UIButton *pauseButton, *closeButton, *returnButton;
+    UIImageView *miniThumbnail;
+    UILabel *miniTitle, *miniChannel;
     UIViewController *currentPanel;
     CGFloat reservedHeight;
     BOOL backgrounded;
@@ -184,6 +187,7 @@ static UIImage *tabImage(NSString *title) {
 - (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry;
 - (void)resetPlayback;
 - (void)startPrepared;
+- (void)updatePlayTitle;
 - (void)showRecentSearches;
 - (void)start;
 - (NSString *)settingKey:(NSString *)item;
@@ -205,6 +209,7 @@ static UIImage *tabImage(NSString *title) {
 
 - (id)initVideo:(NSDictionary *)item {
     if ((self = [self initWithPage:Detail title:@"Video" value:[item objectForKey:@"id"]])) {
+        self.hidesBottomBarWhenPushed = !pad();
         video = [item mutableCopy];
         firstAppearance = YES;
     }
@@ -446,6 +451,14 @@ static UIImage *tabImage(NSString *title) {
     return titleLabel.text ?: input;
 }
 
+- (NSString *)videoChannel {
+    return [video objectForKey:@"author"];
+}
+
+- (UIImage *)videoThumbnail {
+    return poster.image ?: placeholder();
+}
+
 - (void)resetLoop {
     loop = NO;
 }
@@ -453,7 +466,6 @@ static UIImage *tabImage(NSString *title) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     visible = YES;
-    [self.navigationController setNavigationBarHidden:page == Detail animated:NO];
     if (page != Menu) [app() showPanel:self];
     TLLog(@"screen appear page=%@", pageName(page));
     if (page == Local) [self setItems:library(input)];
@@ -505,7 +517,6 @@ static UIImage *tabImage(NSString *title) {
     [super viewDidUnload];
     [app() hidePanel:self];
     [self resetPlayback];
-    backButton = actionsButton = nil;
     [player release];
     player = nil;
     poster = nil;
@@ -539,7 +550,7 @@ static UIImage *tabImage(NSString *title) {
     [TLHTTP clearIdleConnections];
     [player clearConnections];
     [self clearImages];
-    if (!visible || poster.hidden) poster.image = nil;
+    if (!starting && !visible) poster.image = nil;
     if (!visible && (page == Browse || page == Shorts || page == Search || page == Comments)) {
         [self cancelRequest];
         [self resetPages];
@@ -619,15 +630,13 @@ static UITextField *searchFieldInView(UIView *view) {
     [header addSubview:poster];
     [self thumbnail:input];
     play = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    play.frame = CGRectMake(110, 68, 100, 44);
+    play.frame = CGRectMake(75, 68, 170, 44);
     play.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
                              UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [play setTitle:@"Play" forState:UIControlStateNormal];
     [play addTarget:self action:@selector(start) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:play];
     play.hidden = !prepared && !unavailable && !replay;
-    if (unavailable) [play setTitle:@"Retry" forState:UIControlStateNormal];
-    else if (replay) [play setTitle:@"Replay" forState:UIControlStateNormal];
+    [self updatePlayTitle];
     playSpinner = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
     playSpinner.backgroundColor = [UIColor clearColor];
     playSpinner.opaque = NO;
@@ -646,14 +655,8 @@ static UITextField *searchFieldInView(UIView *view) {
     descriptionLabel.numberOfLines = 0;
     [header addSubview:descriptionLabel];
     self.tableView.tableHeaderView = header;
-    backButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    [backButton setTitle:@"Back" forState:UIControlStateNormal];
-    [backButton addTarget:self action:@selector(goBack) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:backButton];
-    actionsButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    [actionsButton setTitle:@"Actions" forState:UIControlStateNormal];
-    [actionsButton addTarget:self action:@selector(actions) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:actionsButton];
+    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithTitle:@"Actions"
+        style:UIBarButtonItemStyleBordered target:self action:@selector(actions)] autorelease];
     [self layoutDetail];
     if (pad() && !playback && !prepared && !unavailable && !replay) [self resolve];
 }
@@ -666,9 +669,6 @@ static UITextField *searchFieldInView(UIView *view) {
     poster.frame = CGRectMake(0, 0, width, height);
     play.center = CGPointMake(width/2, height/2);
     playSpinner.center = play.center;
-    backButton.frame = CGRectMake(8, height+4, 76, 34);
-    actionsButton.frame = CGRectMake(width-94, height+4, 86, 34);
-    height += 38;
     titleLabel.text = [video objectForKey:@"title"] ?: input;
     subtitleLabel.text = TLVideoSubtitle(video);
     descriptionLabel.text = [video objectForKey:@"description"];
@@ -691,10 +691,6 @@ static UITextField *searchFieldInView(UIView *view) {
     if (page != Menu) [app() refreshPlayback];
     if (page == Comments) [self.tableView reloadData];
     if (message && !message.hidden) [self showStatus:message.text loading:[spinner isAnimating] retry:!retryButton.hidden];
-}
-
-- (void)goBack {
-    [self.navigationController popViewControllerAnimated:YES];
 }
 
 - (BOOL)containsItemIn:(NSString *)key field:(NSString *)field {
@@ -728,7 +724,7 @@ static UITextField *searchFieldInView(UIView *view) {
         for (UIButton *button in popover.contentViewController.view.subviews)
             if ([button isKindOfClass:[UIButton class]])
                 [button setTitle:[titles objectAtIndex:button.tag] forState:UIControlStateNormal];
-        [popover presentPopoverFromRect:actionsButton.bounds inView:actionsButton
+        [popover presentPopoverFromBarButtonItem:self.navigationItem.rightBarButtonItem
                permittedArrowDirections:UIPopoverArrowDirectionAny animated:YES];
         return;
     }
@@ -736,7 +732,7 @@ static UITextField *searchFieldInView(UIView *view) {
         destructiveButtonTitle:nil otherButtonTitles:nil] autorelease];
     for (NSString *title in titles) [menu addButtonWithTitle:title];
     menu.cancelButtonIndex = [menu addButtonWithTitle:@"Cancel"];
-    [menu showFromTabBar:self.tabBarController.tabBar];
+    [menu showInView:self.navigationController.view];
 }
 
 - (void)popoverAction:(UIButton *)button {
@@ -753,6 +749,14 @@ static UITextField *searchFieldInView(UIView *view) {
     else if (index == 3) loop = !loop;
 }
 
+- (void)updatePlayTitle {
+    NSString *title = @"Play";
+    if (offerLower) title = @"Try lower quality";
+    else if (replay) title = @"Replay";
+    else if (unavailable) title = @"Retry";
+    [play setTitle:title forState:UIControlStateNormal];
+}
+
 - (void)resetPlayback {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(restartLoop) object:nil];
     [app() endPage:self];
@@ -766,16 +770,18 @@ static UITextField *searchFieldInView(UIView *view) {
     [playSpinner stopAnimating];
     poster.hidden = NO;
     play.hidden = NO;
-    [play setTitle:replay ? @"Replay" : unavailable ? @"Retry" : @"Play" forState:UIControlStateNormal];
+    [self updatePlayTitle];
 }
 
 - (void)start {
     if (starting) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showPreloadError) object:nil];
     [app() activatePage:self];
     replay = NO;
-    retry = NO;
-    retried = NO;
-    if (!prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
+    retry = offerLower;
+    retried = offerLower;
+    offerLower = NO;
+    if (retry || !prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
         playWhenReady = YES;
         [self resolve];
     } else [self startPrepared];
@@ -816,18 +822,35 @@ static UITextField *searchFieldInView(UIView *view) {
     if (loop && replay && visible && ![app() backgrounded]) [self start];
 }
 
+- (void)showPreloadError {
+    if (!visible || starting || [app() backgrounded]) return;
+    if (offerLower)
+        playbackAlert(@"Playback ended before the video was ready. Tap Try lower quality to try another stream.");
+    else if (unavailable)
+        playbackAlert(@"Playback ended before the video was ready. Tap Retry to try again.");
+}
+
 - (void)playbackEnded:(TLPlaybackOutcome)outcome {
     BOOL error = outcome == TLPlaybackError;
+    if (outcome == TLPreloadExit) {
+        NSArray *lower = retried ? nil : TLLowerVariants(prepared);
+        offerLower = [lower count] > 0;
+        error = !offerLower;
+        if (offerLower) {
+            prepared.alternatives = lower;
+            TLImportantLog(@"legacy preload exit lower quality available=%lu", (unsigned long)[lower count]);
+        }
+    }
     replay = outcome == TLCompleted;
     starting = NO;
     [playSpinner stopAnimating];
     poster.hidden = NO;
     if (!poster.image) poster.image = placeholder();
     play.hidden = NO;
-    [play setTitle:replay ? @"Replay" : @"Play" forState:UIControlStateNormal];
+    [self updatePlayTitle];
     if (replay && loop && visible && ![app() backgrounded]) {
         [self performSelector:@selector(restartLoop) withObject:nil afterDelay:0];
-    } else if (error && !retried && visible && ![app() backgrounded] &&
+    } else if (outcome == TLPlaybackError && !retried && visible && ![app() backgrounded] &&
                ([prepared.alternatives count] || (!retry && ![defaults() boolForKey:@"ForceHLS"]))) {
         retried = retry = YES;
         playWhenReady = YES;
@@ -838,16 +861,24 @@ static UITextField *searchFieldInView(UIView *view) {
         [prepared release];
         prepared = nil;
         [play setTitle:@"Retry" forState:UIControlStateNormal];
-        if (visible && ![app() backgrounded]) playbackAlert(@"The video could not be loaded. Please try again.");
+        if (visible && ![app() backgrounded] && outcome != TLPreloadExit)
+            playbackAlert(@"The video could not be loaded. Please try again.");
     }
     if (!playWhenReady) [app() endPage:self];
+    if (outcome == TLPreloadExit) {
+        // Let the 3.1 fullscreen window dismiss before presenting the alert.
+        [self performSelector:@selector(showPreloadError) withObject:nil afterDelay:0.25];
+    }
 }
 
 - (void)job:(TLJob *)job finished:(id)result {
     if (job.action == TLThumbnail) {
         [loading removeObjectForKey:job.input];
         UIImage *image = result ? [UIImage imageWithData:result] : nil;
-        if (page == Detail && [job.input isEqualToString:input]) poster.image = image ?: placeholder();
+        if (page == Detail && [job.input isEqualToString:input]) {
+            poster.image = image ?: placeholder();
+            [app() refreshPlayback];
+        }
         if (!image && result) TLImportantLog(@"thumbnail decode failed video=%@", job.input);
         if ([imageOrder count] >= 8) {
             [images removeObjectForKey:[imageOrder objectAtIndex:0]];
@@ -1262,6 +1293,10 @@ static UITextField *searchFieldInView(UIView *view) {
     nowPlaying.hidden = YES;
 }
 
+- (void)closePlayback {
+    [activePage resetPlayback];
+}
+
 - (void)togglePlayback {
     [[activePage player] togglePlay];
 }
@@ -1284,32 +1319,59 @@ static UITextField *searchFieldInView(UIView *view) {
         return;
     }
     BOOL show = activePage && currentPanel && currentPanel != activePage;
-    [self reserveHeight:show ? 44 : 0];
+    [self reserveHeight:show ? 52 : 0];
     nowPlaying.hidden = !show;
-    if (!show) return;
+    if (!show) {
+        miniThumbnail.image = nil;
+        miniTitle.text = miniChannel.text = nil;
+        return;
+    }
     if (!nowPlaying) {
         nowPlaying = [[UIView alloc] initWithFrame:CGRectZero];
-        nowPlaying.backgroundColor = [UIColor colorWithWhite:0.92 alpha:1];
+        nowPlaying.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1];
         nowPlaying.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-        pauseButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-        [pauseButton addTarget:self action:@selector(togglePlayback) forControlEvents:UIControlEventTouchUpInside];
-        [nowPlaying addSubview:pauseButton];
+        miniThumbnail = [[[UIImageView alloc] initWithFrame:CGRectMake(4, 3, 60, 45)] autorelease];
+        [nowPlaying addSubview:miniThumbnail];
+        miniTitle = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+        miniChannel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+        for (UILabel *label in [NSArray arrayWithObjects:miniTitle, miniChannel, nil]) {
+            label.backgroundColor = [UIColor clearColor];
+            label.lineBreakMode = UILineBreakModeTailTruncation;
+            [nowPlaying addSubview:label];
+        }
+        miniTitle.font = [UIFont boldSystemFontOfSize:14];
+        miniTitle.textColor = [UIColor whiteColor];
+        miniChannel.font = [UIFont systemFontOfSize:12];
+        miniChannel.textColor = [UIColor lightGrayColor];
         returnButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        returnButton.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-        returnButton.titleLabel.lineBreakMode = UILineBreakModeTailTruncation;
-        [returnButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+        returnButton.accessibilityLabel = @"Return to video";
         [returnButton addTarget:self action:@selector(returnToVideo) forControlEvents:UIControlEventTouchUpInside];
         [nowPlaying addSubview:returnButton];
+        pauseButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [pauseButton addTarget:self action:@selector(togglePlayback) forControlEvents:UIControlEventTouchUpInside];
+        [nowPlaying addSubview:pauseButton];
+        closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [closeButton addTarget:self action:@selector(closePlayback) forControlEvents:UIControlEventTouchUpInside];
+        closeButton.accessibilityLabel = @"Close";
+        [closeButton setImage:TLPlaybackIcon(TLCloseIcon) forState:UIControlStateNormal];
+        [nowPlaying addSubview:closeButton];
         [container.view addSubview:nowPlaying];
     }
     CGRect bounds = pad() ? navigation.view.frame : [(UITabBarController *)container tabBar].frame;
     CGFloat bottom = pad() ? CGRectGetMaxY(bounds) : CGRectGetMinY(bounds);
-    nowPlaying.frame = CGRectMake(bounds.origin.x, bottom-44, bounds.size.width, 44);
-    pauseButton.frame = CGRectMake(6, 4, 78, 36);
-    returnButton.frame = CGRectMake(90, 0, bounds.size.width-96, 44);
-    [pauseButton setTitle:[[activePage player] playing] ? @"Pause" : @"Resume" forState:UIControlStateNormal];
-    [returnButton setTitle:[NSString stringWithFormat:@"Now Playing ? %@", [activePage videoTitle]]
-                  forState:UIControlStateNormal];
+    CGFloat width = bounds.size.width;
+    nowPlaying.frame = CGRectMake(bounds.origin.x, bottom-52, width, 52);
+    miniTitle.frame = CGRectMake(72, 5, MAX(0, width-164), 22);
+    miniChannel.frame = CGRectMake(72, 26, MAX(0, width-164), 20);
+    returnButton.frame = CGRectMake(0, 0, width-88, 52);
+    pauseButton.frame = CGRectMake(width-88, 4, 44, 44);
+    closeButton.frame = CGRectMake(width-44, 4, 44, 44);
+    miniThumbnail.image = [activePage videoThumbnail];
+    miniTitle.text = [activePage videoTitle];
+    miniChannel.text = [activePage videoChannel];
+    BOOL playing = [[activePage player] playing];
+    pauseButton.accessibilityLabel = playing ? @"Pause" : @"Play";
+    [pauseButton setImage:TLPlaybackIcon(playing ? TLPauseIcon : TLPlayIcon) forState:UIControlStateNormal];
     [container.view bringSubviewToFront:nowPlaying];
 }
 

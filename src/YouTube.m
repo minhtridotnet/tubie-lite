@@ -343,6 +343,8 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         }
         if (status > 0) {
             variant.alternatives = [variants subarrayWithRange:NSMakeRange(index, [variants count]-index)];
+            TLLog(@"HLS rendition height=%d codecs=%@ fps=%.3f", variant.height,
+                  variant.codecs ?: @"unknown", variant.frameRate);
             TLImportantLog(@"HLS selected client=%@ format=%@ audio=%@", variant.client, variant.format,
                            paired ? @"local pair" : variant.audio ? @"separate" : @"combined");
         } else {
@@ -415,6 +417,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         stream.expires = [NSDate timeIntervalSinceReferenceDate] + (ttl > 0 ? ttl : 300);
         if (mp4) {
             stream.url = mp4;
+            stream.height = 360;
             stream.format = @"MP4 360p (itag 18)";
             [page drain];
             [duration release];
