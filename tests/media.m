@@ -339,6 +339,17 @@ int main(void) {
                  "{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.42001e,mp4a.40.2\",\"url\":\"https://example.org/default\",\"audioTrack\":{\"audioIsDefault\":true}},"
                  "{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.4d401e,mp4a.40.2\",\"url\":\"https://example.org/original\",\"audioTrack\":{\"audioIsOriginal\":true}}]}}");
     assert([[TLProgressive(json) path] isEqualToString:@"/original"]);
+    assert([[[TLProgressiveForDevice(json, NULL, YES) objectAtIndex:0] path] isEqualToString:@"/original"]);
+    json = parse(@"{\"streamingData\":{\"formats\":["
+                 "{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.4d401e,mp4a.40.2\",\"url\":\"https://example.org/main\"},"
+                 "{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.42E01E,mp4a.40.2\",\"url\":\"https://example.org/base\"}]}}");
+    NSArray *preferred = TLProgressiveForDevice(json, NULL, YES);
+    assert([preferred count] == 2 && [[[preferred objectAtIndex:0] path] isEqualToString:@"/base"]);
+    assert([[[preferred objectAtIndex:1] path] isEqualToString:@"/main"]);
+    assert([[TLProgressive(json) path] isEqualToString:@"/main"]);
+    assert([TLSystemName(@"3.2.2") isEqualToString:@"iPhone OS 3.2.2"]);
+    assert([TLSystemName(@"4.0") isEqualToString:@"iOS 4.0"]);
+    assert([TLSystemName(@"10.3.4") isEqualToString:@"iOS 10.3.4"]);
     assert(!TLProgressive(parse(@"{\"streamingData\":{\"adaptiveFormats\":[{\"itag\":18}]}}")));
     NSURL *base = [NSURL URLWithString:@"https://example.org/a/master.m3u8"];
     NSString *master = @"#EXTM3U\n"
@@ -374,6 +385,10 @@ int main(void) {
     assert([lower count] == 3 && [lower objectAtIndex:0] == same &&
            [lower objectAtIndex:1] == one && [lower objectAtIndex:2] == two);
     assert(![TLLowerVariants(two) count]);
+    NSArray *ordered = TLPreferBaseline([NSArray arrayWithObjects:selected, two, one, nil]);
+    assert([ordered count] == 3 && [ordered objectAtIndex:0] == one &&
+           [ordered objectAtIndex:1] == selected && [ordered objectAtIndex:2] == two);
+    assert([[TLPreferBaseline([NSArray arrayWithObject:selected]) lastObject] isEqual:selected]);
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
     assert(TLSeekTime(20, 60, -15) == 5 && TLSeekTime(0, 0, 10) < 0);
     unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,
@@ -437,6 +452,16 @@ int main(void) {
     assert(TLRange(@"bytes=-3", 10, &start, &length) && start == 7 && length == 3);
     assert(TLRange(@"bytes=9-", 10, &start, &length) && start == 9 && length == 1);
     assert(!TLRange(@"bytes=10-", 10, &start, &length));
+    NSString *segmentHeader = TLSegmentHeaders(211312, nil, &start, &length);
+    assert(start == 0 && length == 211312);
+    assert([segmentHeader hasPrefix:@"HTTP/1.1 200 OK\r\n"]);
+    assert([segmentHeader rangeOfString:@"Content-Type: video/MP2T\r\n"].location != NSNotFound);
+    assert([segmentHeader hasSuffix:@"Content-Length: 211312\r\n\r\n"]);
+    segmentHeader = TLSegmentHeaders(211312, @"bytes=188-375", &start, &length);
+    assert(start == 188 && length == 188 && [segmentHeader hasPrefix:@"HTTP/1.1 206 Partial Content\r\n"]);
+    assert([segmentHeader hasSuffix:@"Content-Range: bytes 188-375/211312\r\nContent-Length: 188\r\n\r\n"]);
+    segmentHeader = TLSegmentHeaders(211312, @"bytes=211312-", &start, &length);
+    assert(length == 0 && [segmentHeader hasPrefix:@"HTTP/1.1 416 Range Not Satisfiable\r\n"]);
     [pool drain];
     return 0;
 }

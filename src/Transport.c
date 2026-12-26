@@ -47,6 +47,7 @@ const char *TLPairResult(int result) {
         case TLBadPlaylist: return "incompatible HLS playlists";
         case TLEncrypted: return "encrypted HLS is unsupported";
         case TLNoCombinedAudio: return "no compatible audio in MPEG-TS";
+        case TLStorageFailed: return "temporary segment storage failed";
         default: return "output interrupted";
     }
 }
@@ -534,6 +535,37 @@ int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireA
 int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime) {
     Track track = {.read=readBytes, .input=audio, .outputPID=AudioPID};
     return prepareAudio(&track, videoTime);
+}
+
+typedef struct {
+    FILE *file;
+    long long length;
+    int failed;
+} SegmentFile;
+
+static int stageBytes(void *destination, const void *bytes, int length) {
+    SegmentFile *output = destination;
+    if (output->length + length > 8*1024*1024 ||
+        fwrite(bytes, 1, (size_t)length, output->file) != (size_t)length) {
+        output->failed = 1;
+        return 0;
+    }
+    output->length += length;
+    return 1;
+}
+
+int TLStageSegment(FILE *file, TLProduceSegment produce, void *context, TLContinuity *state, long long *length) {
+    *length = 0;
+    if (!file) return TLStorageFailed;
+    SegmentFile output = {file, 0, 0};
+    TLContinuity next = *state;
+    int result = produce(context, stageBytes, &output, &next);
+    if (output.failed) return TLStorageFailed;
+    if (result < 0) return result;
+    if (fflush(file) || fseek(file, 0, SEEK_SET)) return TLStorageFailed;
+    *state = next;
+    *length = output.length;
+    return result;
 }
 
 int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,

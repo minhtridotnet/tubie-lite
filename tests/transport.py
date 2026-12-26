@@ -180,7 +180,19 @@ def run(library, directory):
     transport.TLProbeVideo.argtypes = [callback, c.c_void_p, c.POINTER(c.c_int64), c.c_int]
     transport.TLProbeAudio.argtypes = [callback, c.c_void_p, c.c_int64]
 
-    def mux(left, right, expected, probe=False, state=None, sequence=0, discontinuity=False):
+    produce = c.CFUNCTYPE(c.c_int, c.c_void_p, callback, c.c_void_p, c.POINTER(Continuity))
+    stage = transport.TLStageSegment
+    stage.argtypes = [c.c_void_p, produce, c.c_void_p, c.POINTER(Continuity), c.POINTER(c.c_longlong)]
+    stage.restype = c.c_int
+    libc = c.CDLL(None)
+    libc.tmpfile.restype = c.c_void_p
+    libc.fopen.argtypes = [c.c_char_p, c.c_char_p]
+    libc.fopen.restype = c.c_void_p
+    libc.fclose.argtypes = [c.c_void_p]
+    libc.fread.argtypes = [c.c_void_p, c.c_size_t, c.c_size_t, c.c_void_p]
+    libc.fread.restype = c.c_size_t
+
+    def mux(left, right, expected, probe=False, state=None, sequence=0, discontinuity=False, storage=None):
         inputs = [io.BytesIO(left), io.BytesIO(right)]
         output = io.BytesIO()
 
@@ -195,7 +207,31 @@ def run(library, directory):
             output.write(c.string_at(buffer, count))
             return 1
 
-        if state is None:
+        if storage is not None:
+            @produce
+            def produce_segment(_, writer, destination, current):
+                return segment(read, 1, 2, writer, destination, current, sequence, discontinuity)
+
+            file = libc.tmpfile() if storage == "file" else libc.fopen(b"/dev/full", b"wb")
+            assert file
+            length = c.c_longlong()
+            original = bytes(state)
+            try:
+                result = stage(file, produce_segment, None, c.byref(state), c.byref(length))
+                if storage == "full":
+                    assert result == -20 and not length.value and bytes(state) == original
+                    inputs[0].seek(0)
+                    inputs[1].seek(0)
+                    result = segment(read, 1, 2, write, None, c.byref(state), sequence, discontinuity)
+                elif result > 0:
+                    buffer = c.create_string_buffer(length.value + 1)
+                    assert libc.fread(buffer, 1, len(buffer), file) == length.value
+                    output.write(buffer.raw[:length.value])
+                else:
+                    assert bytes(state) == original and not length.value
+            finally:
+                libc.fclose(file)
+        elif state is None:
             result = combine(read, 1, 2, callback() if probe else write, None)
         else:
             result = segment(read, 1, 2, write, None, c.byref(state), sequence, discontinuity)
@@ -266,6 +302,13 @@ def run(library, directory):
     assert state.adjustment == -1 and next(audio_timestamps(second)) == next_pts
     assert state.first_video_pts == state.first_video_dts == state.first_generated_pcr == next_pts
     check_packets(first + second)
+    for storage in ("file", "full"):
+        staged = Continuity()
+        assert mux(video, sound, 2, state=staged, sequence=9, storage="file") == first
+        assert mux(second_video, packed_audio(frames, next_pts+1), 2,
+                   state=staged, sequence=10, storage=storage) == second
+        assert bytes(staged) == bytes(state)
+        assert not mux(video[:188], sound, -9, state=staged, sequence=11, storage="file")
     assert second[3] & 15 == 1
     assert first[2*188+5] & 128 and not second[2*188+5] & 128
     for number, reset, jitter in [(11, False, 500), (13, False, 1), (14, True, 1)]:

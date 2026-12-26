@@ -33,6 +33,10 @@ NSString *TLProxyKey(NSString *path, NSString *route) {
     return [path substringFromIndex:[route length]];
 }
 
+NSString *TLSystemName(NSString *version) {
+    return [NSString stringWithFormat:@"%@ %@", [version intValue] == 3 ? @"iPhone OS" : @"iOS", version];
+}
+
 NSURL *TLThumbnailURL(NSString *videoID) {
     return [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/default.jpg", videoID]];
 }
@@ -68,7 +72,17 @@ TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentM
     return TLPreloadExit;
 }
 
+static BOOL baselineAAC(NSString *codecs) {
+    NSString *lower = [codecs lowercaseString];
+    return [lower length] && [lower rangeOfString:@"avc1.42"].location != NSNotFound &&
+           [lower rangeOfString:@"mp4a.40.2"].location != NSNotFound;
+}
+
 NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic) {
+    return TLProgressiveForDevice(json, diagnostic, NO);
+}
+
+NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL preferBaseline) {
     int data = [json field:@"streamingData" in:1];
     int formats = [json field:@"formats" in:data];
     NSMutableArray *urls = [NSMutableArray array], *ranks = [NSMutableArray array];
@@ -96,6 +110,8 @@ NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic) {
                              [[json string:[json field:@"audioIsDefault" in:track]] boolValue]);
         reason = @"excluded audio";
         if (!rank) continue;
+        // Keep original audio ahead of default tracks, then prefer Baseline within each rank.
+        rank = rank * 2 + (preferBaseline && baselineAAC(codecs));
         NSString *link = [json string:[json field:@"url" in:f]];
         reason = [json field:@"signatureCipher" in:f] || [json field:@"cipher" in:f] ? @"cipher only" : @"missing direct URL";
         if (![link hasPrefix:@"https://"]) continue;
@@ -218,6 +234,17 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
     return [variants valueForKey:@"stream"];
 }
 
+NSArray *TLPreferBaseline(NSArray *variants) {
+    NSMutableArray *preferred = [NSMutableArray array];
+    NSMutableArray *fallback = [NSMutableArray array];
+    for (TLStream *candidate in variants) {
+        if (baselineAAC(candidate.codecs)) [preferred addObject:candidate];
+        else [fallback addObject:candidate];
+    }
+    [preferred addObjectsFromArray:fallback];
+    return preferred;
+}
+
 NSArray *TLLowerVariants(TLStream *selected) {
     NSMutableArray *lower = [NSMutableArray array];
     for (TLStream *candidate in selected.alternatives) {
@@ -257,6 +284,23 @@ BOOL TLRange(NSString *range, long long total, long long *start, long long *leng
     long long end = [left length] && [right length] ? MIN(total-1, [right longLongValue]) : total-1;
     *length = end - *start + 1;
     return YES;
+}
+
+NSString *TLSegmentHeaders(long long total, NSString *range, long long *start, long long *length) {
+    *start = 0;
+    *length = total;
+    NSString *status = @"200 OK", *contentRange = @"";
+    if (range) {
+        if (!TLRange(range, total, start, length)) {
+            *length = 0;
+            return [NSString stringWithFormat:@"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", total];
+        }
+        status = @"206 Partial Content";
+        contentRange = [NSString stringWithFormat:@"Content-Range: bytes %lld-%lld/%lld\r\n",
+                        *start, *start + *length - 1, total];
+    }
+    return [NSString stringWithFormat:@"HTTP/1.1 %@\r\nConnection: close\r\nContent-Type: video/MP2T\r\nAccept-Ranges: bytes\r\n%@Content-Length: %lld\r\n\r\n",
+            status, contentRange, *length];
 }
 
 NSData *TLPlaylistResponse(NSData *body, NSString *range, BOOL head) {

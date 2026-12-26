@@ -6,7 +6,7 @@
     int listener, workers;
     BOOL stopped, failed, requestedLastSegment;
     NSString *prefix, *route;
-    BOOL finitePair;
+    BOOL finitePair, bufferSegments;
     NSTimeInterval refreshed;
     TLStream *stream;
     NSLock *playlistLock;
@@ -17,7 +17,7 @@
     NSUInteger requests;
     unsigned long long bytes;
 }
-- (NSURL *)start:(TLStream *)source;
+- (NSURL *)start:(TLStream *)source bufferSegments:(BOOL)buffer;
 - (NSURL *)audioURL;
 - (void)stop;
 - (void)clearConnections;

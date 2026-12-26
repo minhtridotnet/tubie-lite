@@ -24,15 +24,19 @@
 @property(nonatomic,retain) TLPlaylist *videoList, *audioList;
 @end
 
+NSString *TLSystemName(NSString *version);
 NSURL *TLProgressive(TLJSON *json);
 NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic);
+NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL preferBaseline);
 NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix);
 typedef enum { TLCompleted, TLDismissed, TLPlaybackError, TLPreloadExit } TLPlaybackOutcome;
 TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed);
 NSArray *TLLowerVariants(TLStream *selected);
+NSArray *TLPreferBaseline(NSArray *variants);
 NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy);
 enum { TLTrackH264 = 1, TLTrackAAC = 2 };
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length);
+NSString *TLSegmentHeaders(long long total, NSString *range, long long *start, long long *length);
 NSData *TLPlaylistResponse(NSData *body, NSString *range, BOOL head);
 BOOL TLValidRange(NSString *range);
 // Normalize a single requested range against a known entity size.

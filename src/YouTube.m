@@ -150,7 +150,9 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     job->queued = [NSDate timeIntervalSinceReferenceDate];
     job->forceHLS = kind == TLRetryHLS || [[NSUserDefaults standardUserDefaults] boolForKey:@"ForceHLS"];
     job->showShorts = [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowShortsInSearch"];
-    job->legacy = [[[UIDevice currentDevice] systemVersion] intValue] < 5;
+    NSString *system = [UIDevice currentDevice].systemVersion;
+    job->legacy = [system intValue] < 5;
+    job->preferBaseline = [system intValue] == 3 && ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
     [NSThread detachNewThreadSelector:@selector(run) toTarget:job withObject:nil];
     return job;
 }
@@ -384,7 +386,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
         NSString *diagnostic = json ? @"skipped" : @"unavailable";
-        NSArray *urls = forceHLS || !json ? nil : TLProgressiveCandidates(json, &diagnostic);
+        NSArray *urls = forceHLS || !json ? nil : TLProgressiveForDevice(json, &diagnostic, preferBaseline);
         TLImportantLog(@"player client=%@ status=%@ itag18=%@ hls=%d", client, status ?: @"missing", diagnostic, [hls length] > 0);
         NSURL *mp4 = nil;
         for (NSURL *url in urls) {
@@ -456,6 +458,6 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         [page drain];
     }
     [combined addObjectsFromArray:paired];
-    return [self selectVariant:combined];
+    return [self selectVariant:preferBaseline ? TLPreferBaseline(combined) : combined];
 }
 @end

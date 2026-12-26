@@ -402,8 +402,8 @@ static UIImage *tabImage(NSString *title) {
             [NSArray arrayWithObjects:@"Author", @"Samcejko", nil],
             [NSArray arrayWithObjects:@"Maintainer", @"minhtridotnet", nil],
             [NSArray arrayWithObjects:@"Root Certificates", [NSString stringWithFormat:@"%lu", (unsigned long)[TLHTTP rootCertificateCount]], nil],
-            [NSArray arrayWithObjects:@"Device", [NSString stringWithFormat:@"%@ - iOS %@", hardwareModel(),
-                                   [UIDevice currentDevice].systemVersion], nil], nil]];
+            [NSArray arrayWithObjects:@"Device", [NSString stringWithFormat:@"%@ - %@", hardwareModel(),
+                                   TLSystemName([UIDevice currentDevice].systemVersion)], nil], nil]];
     } else if (page == Search) {
         search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
         search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -625,7 +625,8 @@ static UITextField *searchFieldInView(UIView *view) {
     player.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [header addSubview:player];
     poster = [[[UIImageView alloc] initWithFrame:player.frame] autorelease];
-    poster.contentMode = UIViewContentModeScaleAspectFit;
+    poster.contentMode = UIViewContentModeScaleAspectFill;
+    poster.clipsToBounds = YES;
     poster.image = placeholder();
     [header addSubview:poster];
     [self thumbnail:input];
@@ -965,7 +966,7 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (page == Detail && section == 0) return 2;
+    if (page == Detail && section == 0) return 1;
     if (showingRecent && [items count]) return [items count]+1;
     return [items count] + ([previousPages count] ? 1 : 0) + ([currentPage hasNext] ? 1 : 0);
 }
@@ -1050,11 +1051,6 @@ static UITextField *searchFieldInView(UIView *view) {
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleBlue;
     if (page == Detail && path.section == 0) {
-        if (path.row == 1) {
-            cell.textLabel.text = @"Stats for Nerds";
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
-        }
         cell.textLabel.text = [token length] ? @"Comments" : (request && !loadingPage) ? @"Comment" : @"Comments unavailable";
         if ([token length]) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         else cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -1156,8 +1152,7 @@ static UITextField *searchFieldInView(UIView *view) {
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (page == Detail && path.section == 0) {
-        if (path.row == 1) [player showStats];
-        else if ([token length]) [app() open:[[[TLPage alloc] initWithPage:Comments title:@"Comments" value:token] autorelease]];
+        if ([token length]) [app() open:[[[TLPage alloc] initWithPage:Comments title:@"Comments" value:token] autorelease]];
         return;
     }
     if (page == Comments) return;

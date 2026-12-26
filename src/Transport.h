@@ -2,6 +2,7 @@
 #define TL_TRANSPORT_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 
 typedef int (*TLReadBytes)(void *source, void *bytes, int length);
 typedef int (*TLWriteBytes)(void *destination, const void *bytes, int length);
@@ -12,7 +13,7 @@ enum {
     TLMP4 = -5, TLUnknownContainer = -6, TLTruncated = -7, TLBadPacket = -8,
     TLNoMap = -9, TLNoVideo = -10, TLNoAudio = -11, TLBadProfile = -12,
     TLNoTimestamp = -13, TLNoClock = -14, TLVideoHTTP = -15, TLAudioHTTP = -16,
-    TLBadPlaylist = -17, TLEncrypted = -18, TLNoCombinedAudio = -19
+    TLBadPlaylist = -17, TLEncrypted = -18, TLNoCombinedAudio = -19, TLStorageFailed = -20
 };
 
 int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio);
@@ -29,6 +30,10 @@ typedef struct {
     int videoPID, audioPID, packetFlags;
     int64_t firstVideoPTS, firstVideoDTS, firstGeneratedPCR;
 } TLContinuity;
+
+typedef int (*TLProduceSegment)(void *context, TLWriteBytes writeBytes, void *destination, TLContinuity *state);
+// Only commit the new continuity once the complete file can be read back.
+int TLStageSegment(FILE *file, TLProduceSegment produce, void *context, TLContinuity *state, long long *length);
 
 int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
                      void *destination, TLContinuity *state, int64_t sequence, int discontinuity);

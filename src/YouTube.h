@@ -13,7 +13,7 @@ typedef enum {
     TLAction action;
     NSString *input;
     id<TLJobDelegate> delegate;
-    BOOL forceHLS, cancelled, legacy, showShorts;
+    BOOL forceHLS, cancelled, legacy, showShorts, preferBaseline;
     NSTimeInterval queued;
     id result;
     NSArray *candidates;

@@ -132,7 +132,8 @@ BOOL TLBackgroundEnabled(void) {
     stream = [source retain];
     videoID = [video copy];
     proxy = [[TLProxy alloc] init];
-    NSURL *url = [proxy start:stream];
+    BOOL legacyPlayer = ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
+    NSURL *url = [proxy start:stream bufferSegments:legacyPlayer];
     if (!url) {
         [self stop];
         return NO;

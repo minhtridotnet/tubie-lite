@@ -46,7 +46,8 @@ static BOOL sendText(int fd, NSString *text) {
     @synchronized(self) { return finitePair && !requestedLastSegment; }
 }
 
-- (NSURL *)start:(TLStream *)source {
+- (NSURL *)start:(TLStream *)source bufferSegments:(BOOL)buffer {
+    bufferSegments = buffer;
     if (!source) return nil;
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -161,9 +162,14 @@ typedef struct {
     BOOL started;
     FILE *temporary;
     long long length, delivered;
+    NSArray *pair;
+    long long sequence;
+    BOOL discontinuity;
+    TLWriteBytes bufferWrite;
+    void *buffer;
 } PairOutput;
 
-static FILE *rangeFile(void) {
+static FILE *segmentFile(void) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"tubie-XXXXXX"];
     char *name = strdup([path fileSystemRepresentation]);
     if (!name) return NULL;
@@ -181,12 +187,7 @@ static FILE *rangeFile(void) {
 
 - (BOOL)sendPair:(PairOutput *)output data:(const void *)data count:(int)count {
     @synchronized(self) { if (stopped) return NO; }
-    if (output->temporary) {
-        // A range response needs the final length. Bound temporary storage to one segment.
-        if (output->length + count > 8*1024*1024 || fwrite(data, 1, count, output->temporary) != (size_t)count) return NO;
-        output->length += count;
-        return YES;
-    }
+    if (output->bufferWrite) return output->bufferWrite(output->buffer, data, count);
     if (!output->started) {
         output->started = YES;
         if (!sendText(output->fd, @"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: video/MP2T\r\n\r\n")) return 0;
@@ -202,25 +203,40 @@ static int sendPair(void *context, const void *data, int count) {
     return [output->proxy sendPair:output data:data count:count];
 }
 
-- (void)sendPairRange:(PairOutput *)output range:(NSString *)range head:(BOOL)head {
+- (int)producePair:(PairOutput *)output state:(TLContinuity *)state {
+    @synchronized(self) { if (stopped) return TLWriteFailed; }
+    return TLTransferPair(output->pair, stream.agent, connections, sendPair, output, state,
+                          output->sequence, output->discontinuity);
+}
+
+static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination, TLContinuity *state) {
+    PairOutput *output = context;
+    output->bufferWrite = writeBytes;
+    output->buffer = destination;
+    int result = [output->proxy producePair:output state:state];
+    output->bufferWrite = NULL;
+    output->buffer = NULL;
+    return result;
+}
+
+- (BOOL)sendBufferedPair:(PairOutput *)output range:(NSString *)range head:(BOOL)head {
     long long start, length;
-    if (!TLRange(range, output->length, &start, &length)) {
-        sendText(output->fd, [NSString stringWithFormat:@"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", output->length]);
-        return;
-    }
-    if (fseek(output->temporary, (long)start, SEEK_SET)) return [self fail:output->fd code:502];
-    NSString *headers = [NSString stringWithFormat:@"HTTP/1.1 206 Partial Content\r\nContent-Type: video/MP2T\r\nAccept-Ranges: bytes\r\nContent-Range: bytes %lld-%lld/%lld\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
-                         start, start+length-1, output->length, length];
-    if (!sendText(output->fd, headers) || head) return;
+    NSString *headers = TLSegmentHeaders(output->length, range, &start, &length);
+    if (start && fseek(output->temporary, (long)start, SEEK_SET)) return NO;
+    @synchronized(self) { if (stopped) return NO; }
+    output->started = YES;
+    if (!sendText(output->fd, headers)) return NO;
+    if (head) return YES;
     char buffer[4096];
     while (length > 0) {
-        @synchronized(self) { if (stopped) return; }
+        @synchronized(self) { if (stopped) return NO; }
         size_t count = fread(buffer, 1, (size_t)MIN(length, 4096LL), output->temporary);
-        if (!count || !sendAll(output->fd, buffer, (int)count)) return;
+        if (!count || !sendAll(output->fd, buffer, (int)count)) return NO;
         length -= count;
         output->delivered += count;
         @synchronized(self) { bytes += count; }
     }
+    return YES;
 }
 
 - (void)servePair:(NSArray *)pair fd:(int)fd head:(BOOL)head range:(NSString *)range
@@ -236,24 +252,38 @@ static int sendPair(void *context, const void *data, int count) {
             return;
         }
     }
-    PairOutput output = {self, fd, NO, NULL, 0, 0};
+    PairOutput output = {.proxy=self, .fd=fd, .pair=pair, .sequence=sequence, .discontinuity=discontinuity};
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    if (range) output.temporary = rangeFile();
     TLContinuity local = {0};
     if (range) continuity.valid = 0;
-    int result = range && !output.temporary ? TLWriteFailed :
-        TLTransferPair(pair, stream.agent, connections, sendPair, &output, range ? &local : &continuity, sequence, discontinuity);
+    int result;
+    BOOL buffered = range || bufferSegments;
+    if (buffered) {
+        output.temporary = segmentFile();
+        result = TLStageSegment(output.temporary, bufferPair, &output, range ? &local : &continuity, &output.length);
+        if (result > 0 && ![self sendBufferedPair:&output range:range head:head]) result = TLWriteFailed;
+        if (output.temporary) fclose(output.temporary);
+        output.temporary = NULL;
+        if (result == TLStorageFailed && !range) {
+            // The staged attempt sent no headers and left continuity untouched.
+            TLImportantLog(@"HLS temporary storage failed sequence=%lld, retrying as stream", sequence);
+            [pool drain];
+            pool = [[NSAutoreleasePool alloc] init];
+            buffered = NO;
+            result = [self producePair:&output state:&continuity];
+        }
+    } else result = [self producePair:&output state:&continuity];
     if (result < 0) continuity.valid = 0;
     [pool drain];
-    if (result > 0 && range) [self sendPairRange:&output range:range head:head];
-    if (output.temporary) fclose(output.temporary);
     [pairLock unlock];
     if (result < 0 && (result != TLWriteFailed || range)) {
         if (result == TLVideoHTTP || result == TLAudioHTTP) TLImportantLog(@"HLS segment failed: %s", TLPairResult(result));
         if (!output.started) [self fail:fd code:502];
         else @synchronized(self) { failed = YES; }
     }
-    TLLog(@"HLS segment sequence=%lld delivered=%lld result=%s", sequence, output.delivered, TLPairResult(result));
+    TLLog(@"HLS segment sequence=%lld mode=%@ length=%lld delivered=%lld result=%s", sequence,
+          range ? @"range" : buffered ? @"buffered" : @"stream",
+          buffered ? output.length : -1LL, output.delivered, TLPairResult(result));
 }
 
 - (NSData *)playlistBody:(BOOL)audio {
