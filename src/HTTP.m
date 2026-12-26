@@ -1,6 +1,7 @@
 #import "HTTP.h"
 #import "Diagnostics.h"
 #include <pthread.h>
+#include <errno.h>
 #include <psa/crypto.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -11,7 +12,7 @@ static mbedtls_x509_crt roots;
 static pthread_once_t initializeTLS = PTHREAD_ONCE_INIT;
 static BOOL ready;
 static NSUInteger rootCount;
-static NSMutableArray *idleConnections;
+static TLConnectionPool *idleConnections;
 
 static void loadRoots(void) {
     mbedtls_x509_crt_init(&roots);
@@ -157,9 +158,15 @@ static void loadRoots(void) {
             headers = [response retain];
             chunked = [[[headers objectForKey:@"transfer-encoding"] lowercaseString] isEqualToString:@"chunked"];
             NSString *size = [headers objectForKey:@"content-length"];
-            remaining = size && !chunked ? [size longLongValue] : -1;
+            if (size && !chunked) {
+                const char *start = [size UTF8String];
+                char *end;
+                remaining = strtoll(start, &end, 10);
+                if (end == start || *end || remaining < 0) return NO;
+            } else remaining = -1;
             NSString *connection = [[headers objectForKey:@"connection"] lowercaseString];
-            if ((!chunked && remaining < 0) || [connection isEqualToString:@"close"]) keepAlive = NO;
+            if ((!chunked && remaining < 0) || (connection && [connection rangeOfString:@"close"].location != NSNotFound))
+                keepAlive = NO;
             if (chunked) [response removeObjectForKey:@"content-length"];
             return YES;
         }
@@ -191,77 +198,85 @@ static void loadRoots(void) {
     return nil;
 }
 
-+ (void)clearIdleConnections {
-    @synchronized(self) { [idleConnections removeAllObjects]; }
++ (TLConnectionPool *)sharedPool {
+    @synchronized(self) {
+        if (!idleConnections) idleConnections = [[TLConnectionPool alloc] init];
+        return idleConnections;
+    }
 }
 
-+ (TLHTTP *)takeConnection:(NSURL *)target {
-    @synchronized(self) {
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        for (NSInteger i = (NSInteger)[idleConnections count]-1; i >= 0; i--) {
-            TLHTTP *http = [idleConnections objectAtIndex:i];
-            if (now - http->idleSince > 10) {
-                [idleConnections removeObjectAtIndex:i];
-                continue;
-            }
-            if (![[http->url host] isEqualToString:[target host]]) continue;
-            [http retain];
-            [idleConnections removeObjectAtIndex:i];
-            [http->url release];
-            http->url = [target retain];
-            [http->headers release];
-            http->headers = nil;
-            http->status = 0;
-            http->remaining = 0;
-            return http;
-        }
++ (void)clearIdleConnections {
+    [[self sharedPool] clear];
+}
+
+- (BOOL)canReuse {
+    return keepAlive && !remaining && cursor == available && !mbedtls_ssl_get_bytes_avail(&ssl);
+}
+
+- (BOOL)stillOpen {
+    // An idle TLS socket should have no data waiting. Discard peer shutdowns and unread records.
+    char byte;
+    return recv(socket.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+- (void)recycle:(TLConnectionPool *)pool {
+    [pool put:self];
+}
+
++ (TLHTTP *)pooledRequest:(NSURL *)target fields:(NSDictionary *)fields body:(NSData *)body
+                     pool:(TLConnectionPool *)pool segment:(BOOL)segment {
+    NSString *method = body ? @"POST" : @"GET";
+    TLHTTP *http = [pool take:target];
+    BOOL reused = http != nil;
+    for (;;) {
+        NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+        if (!http) http = [[self alloc] init];
+        [http->url release];
+        http->url = [target retain];
+        [http->headers release];
+        http->headers = nil;
+        http->status = 0;
+        http->remaining = http->chunk = 0;
+        http->chunked = NO;
+        http->keepAlive = YES;
+        BOOL received = (reused || [http connect]) && [http request:method fields:fields body:body];
+        if (received && segment && reused && (http.status == 200 || http.status == 206))
+            received = [http fill] > 0;
+        TLLog(@"HTTP %@ status=%d reused=%d headers=%ldms", method, http->status, reused, TLMillisSince(start));
+        if (received) return [http autorelease];
+        [http release];
+        if (!reused) return nil;
+        TLLog(@"HTTP stale connection, retrying");
+        http = nil;
+        reused = NO;
     }
-    return nil;
+}
+
++ (TLHTTP *)segment:(NSURL *)target headers:(NSDictionary *)fields pool:(TLConnectionPool *)pool {
+    if (![[target scheme] isEqualToString:@"https"] || [target user] || [target port] ||
+        ![[[target host] lowercaseString] hasSuffix:@".googlevideo.com"])
+        return [self open:target method:@"GET" headers:fields body:nil];
+    TLHTTP *http = [self pooledRequest:target fields:fields body:nil pool:pool segment:YES];
+    if (http.status >= 300 && http.status < 400) {
+        NSString *location = [http.headers objectForKey:@"location"];
+        if (!location) return nil;
+        NSURL *next = [[NSURL URLWithString:location relativeToURL:target] absoluteURL];
+        return [self open:next method:@"GET" headers:fields body:nil];
+    }
+    return http;
 }
 
 + (NSData *)fetch:(NSURL *)target headers:(NSDictionary *)fields body:(NSData *)body limit:(NSUInteger)limit {
-    // Only fixed-origin API and thumbnail requests use the pool. Media streams own their sockets.
+    // API and thumbnail requests share a pool separate from media sessions.
     NSString *host = [target host];
     if (![[target scheme] isEqualToString:@"https"] || [target user] || [target port] ||
         (![host isEqualToString:@"www.youtube.com"] && ![host isEqualToString:@"i.ytimg.com"]))
         return [[self open:target method:body ? @"POST" : @"GET" headers:fields body:body] dataWithLimit:limit];
-    NSString *method = body ? @"POST" : @"GET";
-    TLHTTP *http = [self takeConnection:target];
-    BOOL reused = http != nil;
-    for (;;) {
-        NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
-        if (!http) {
-            http = [[self alloc] init];
-            http->url = [target retain];
-            http->keepAlive = YES;
-            if (![http connect]) {
-                TLImportantLog(@"HTTP %@ connect failed", method);
-                [http release];
-                return nil;
-            }
-        }
-        BOOL received = [http request:method fields:fields body:body];
-        TLLog(@"HTTP %@ status=%d reused=%d headers=%ldms", method, http->status, reused, TLMillisSince(start));
-        if (!received && reused && !http->status) {
-            TLLog(@"HTTP stale connection, retrying");
-            [http release];
-            http = nil;
-            reused = NO;
-            continue;
-        }
-        NSData *data = received ? [http dataWithLimit:limit] : nil;
-        if (data && http->keepAlive && !http->remaining && http->cursor == http->available &&
-            !mbedtls_ssl_get_bytes_avail(&http->ssl)) {
-            @synchronized(self) {
-                if (!idleConnections) idleConnections = [[NSMutableArray alloc] init];
-                if ([idleConnections count] == 2) [idleConnections removeObjectAtIndex:0];
-                http->idleSince = [NSDate timeIntervalSinceReferenceDate];
-                [idleConnections addObject:http];
-            }
-        }
-        [http release];
-        return data;
-    }
+    TLConnectionPool *pool = [self sharedPool];
+    TLHTTP *http = [self pooledRequest:target fields:fields body:body pool:pool segment:NO];
+    NSData *data = [http dataWithLimit:limit];
+    if (data) [http recycle:pool];
+    return data;
 }
 
 - (int)read:(void *)bytes length:(int)length {

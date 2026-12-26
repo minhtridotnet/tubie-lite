@@ -42,6 +42,10 @@ static BOOL sendText(int fd, NSString *text) {
     @synchronized(self) { return bytes > 0; }
 }
 
+- (BOOL)endedEarly {
+    @synchronized(self) { return lastSegment && !requestedLastSegment; }
+}
+
 - (NSURL *)start:(TLStream *)source {
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -61,6 +65,7 @@ static BOOL sendText(int fd, NSString *text) {
         return nil;
     }
     stream = [source retain];
+    if (stream.variant) connections = [[TLConnectionPool alloc] init];
     if (stream.legacy && stream.audio) pairLock = [[NSLock alloc] init];
     segments = [[NSMutableDictionary alloc] init];
     route = [[NSString alloc] initWithFormat:@"/%08x%08x/", arc4random(), arc4random()];
@@ -71,7 +76,12 @@ static BOOL sendText(int fd, NSString *text) {
     return [NSURL URLWithString:[prefix stringByAppendingString:file]];
 }
 
+- (void)clearConnections {
+    [connections clear];
+}
+
 - (void)stop {
+    [connections close];
     @synchronized(self) {
         if (!stopped && prefix) shutdown(listener, SHUT_RDWR);
         stopped = YES;
@@ -82,8 +92,10 @@ static BOOL sendText(int fd, NSString *text) {
     [stream release];
     [segments release];
     [pairLock release];
+    [connections release];
     [prefix release];
     [route release];
+    [lastSegment release];
     [super dealloc];
 }
 
@@ -213,13 +225,13 @@ static int sendPair(void *context, const void *data, int count) {
     PairOutput output = {self, fd, NO, NULL, 0};
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     if (range) output.temporary = rangeFile();
-    int result = range && !output.temporary ? TLWriteFailed : TLTransferPair(pair, stream.agent, sendPair, &output);
+    int result = range && !output.temporary ? TLWriteFailed : TLTransferPair(pair, stream.agent, connections, sendPair, &output);
     [pool drain];
     if (result > 0 && range) [self sendPairRange:&output range:range head:head];
     if (output.temporary) fclose(output.temporary);
     [pairLock unlock];
     if (result < 0 && (result != TLWriteFailed || range)) {
-        TLImportantLog(@"HLS segment failed: %s", TLPairResult(result));
+        if (result == TLVideoHTTP || result == TLAudioHTTP) TLImportantLog(@"HLS segment failed: %s", TLPairResult(result));
         if (!output.started) [self fail:fd code:502];
         else @synchronized(self) { failed = YES; }
     } else TLLog(@"HLS segment result=%s", TLPairResult(result));
@@ -243,6 +255,10 @@ static int sendPair(void *context, const void *data, int count) {
     @synchronized(self) {
         if ([fresh count] <= 8 && [segments count] > 16) [segments removeAllObjects];
         [segments addEntriesFromDictionary:fresh];
+        if (!lastSegment && [text hasSuffix:@"#EXT-X-ENDLIST\n"]) {
+            NSArray *lines = [text componentsSeparatedByString:@"\n"];
+            if ([lines count] > 2) lastSegment = [[lines objectAtIndex:[lines count]-3] copy];
+        }
     }
     return text;
 }
@@ -320,7 +336,10 @@ static int sendPair(void *context, const void *data, int count) {
     }
     if (pairLock) {
         NSArray *pair;
-        @synchronized(self) { pair = [[[segments objectForKey:key] retain] autorelease]; }
+        @synchronized(self) {
+            pair = [[[segments objectForKey:key] retain] autorelease];
+            if (!head && [key isEqualToString:lastSegment]) requestedLastSegment = YES;
+        }
         if (!pair) return [self fail:fd code:404];
         return [self servePair:pair fd:fd head:head range:range];
     }
@@ -331,7 +350,9 @@ static int sendPair(void *context, const void *data, int count) {
     }
     if (!url) return [self fail:fd code:404];
     if (range) [fields setObject:range forKey:@"Range"];
-    TLHTTP *http = [TLHTTP open:url method:method headers:fields body:nil];
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    TLHTTP *http = stream.variant && !head ? [TLHTTP segment:url headers:fields pool:connections] :
+                                            [TLHTTP open:url method:method headers:fields body:nil];
     if (http.status != 200 && http.status != 206 && http.status != 416) return [self fail:fd code:502];
     if (http.status == 206 && ![http.headers objectForKey:@"content-range"]) return [self fail:fd code:502];
     int code = http.status;
@@ -367,6 +388,7 @@ static int sendPair(void *context, const void *data, int count) {
         @synchronized(self) { if (stopped) return; }
     }
     unsigned long long sent = 0;
+    n = 0;
     while (remaining != 0) {
         int size = remaining < 0 ? 4096 : (int)MIN(remaining, 4096LL);
         n = [http read:buffer length:size];
@@ -375,7 +397,8 @@ static int sendPair(void *context, const void *data, int count) {
             TLImportantLog(@"proxy upstream read failed code=%d", n);
             break;
         }
-        if (!n || !sendAll(fd, buffer, n)) break;
+        if (!n) break;
+        if (!sendAll(fd, buffer, n)) return;
         sent += n;
         if (remaining > 0) remaining -= n;
         @synchronized(self) {
@@ -383,6 +406,7 @@ static int sendPair(void *context, const void *data, int count) {
             if (stopped) break;
         }
     }
-    TLLog(@"proxy %@ transfer bytes=%llu", kind, sent);
+    if (stream.variant && n >= 0) [http recycle:connections];
+    TLLog(@"proxy %@ transfer bytes=%llu elapsed=%ldms", kind, sent, TLMillisSince(start));
 }
 @end

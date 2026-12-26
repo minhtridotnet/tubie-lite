@@ -54,10 +54,13 @@ typedef struct {
     TLJob *job;
     int count;
     const char *container;
+    int *lastTrack;
+    int track;
 } SegmentReader;
 
 static int readBytes(void *input, void *bytes, int length) {
     SegmentReader *reader = input;
+    if (reader->lastTrack) *reader->lastTrack = reader->track;
     if ([reader->job cancelled]) return -1;
     if (reader->job) {
         if (reader->count >= 32768) return 0;
@@ -80,7 +83,7 @@ static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL au
     NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent",
                             @"bytes=0-32767", @"Range", nil];
     TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
-    SegmentReader reader = {http, job, 0, "unknown"};
+    SegmentReader reader = {http, job, 0, "unknown", NULL, 0};
     int clockPID = -1;
     const char *clockSource = "unknown";
     int result;
@@ -103,14 +106,26 @@ int TLProbeCombined(NSURL *url, NSString *agent, TLJob *job) {
     return probe(url, agent, job, &time, NO, YES);
 }
 
-int TLTransferPair(NSArray *pair, NSString *agent, TLWriteBytes writeBytes, void *destination) {
+int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWriteBytes writeBytes, void *destination) {
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *fields = [NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"];
-    TLHTTP *video = [TLHTTP open:[pair objectAtIndex:0] method:@"GET" headers:fields body:nil];
+    TLHTTP *video = [TLHTTP segment:[pair objectAtIndex:0] headers:fields pool:pool];
     if (video.status != 200) return TLVideoHTTP;
-    TLHTTP *audio = [TLHTTP open:[pair objectAtIndex:1] method:@"GET" headers:fields body:nil];
+    TLHTTP *audio = [TLHTTP segment:[pair objectAtIndex:1] headers:fields pool:pool];
     if (audio.status != 200) return TLAudioHTTP;
-    SegmentReader v = {video, nil, 0, "unknown"}, a = {audio, nil, 0, "unknown"};
-    return TLCombine(readBytes, &v, &a, writeBytes, destination);
+    int last = 0;
+    SegmentReader v = {video, nil, 0, "unknown", &last, 0}, a = {audio, nil, 0, "unknown", &last, 1};
+    int result = TLCombine(readBytes, &v, &a, writeBytes, destination);
+    // A bad packet can arrive after the other track has been consumed in full.
+    // The pool independently checks each response's framing and unread TLS bytes.
+    [video recycle:pool];
+    [audio recycle:pool];
+    TLLog(@"HLS transfer elapsed=%ldms videoBytes=%d audioBytes=%d lastRead=%s offset=%d result=%s",
+          TLMillisSince(start), v.count, a.count, last ? "audio" : "video", last ? a.count : v.count, TLPairResult(result));
+    if (result < 0 && result != TLWriteFailed)
+        TLImportantLog(@"HLS segment failed: %s lastRead=%s offset=%d", TLPairResult(result),
+                       last ? "audio" : "video", last ? a.count : v.count);
+    return result;
 }
 
 static id firstSegment(NSString *playlist, NSDictionary *segments) {

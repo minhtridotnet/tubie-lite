@@ -4,7 +4,9 @@
 #import <mbedtls/ctr_drbg.h>
 #import <mbedtls/entropy.h>
 
-@interface TLHTTP : NSObject {
+#import "ConnectionPool.h"
+
+@interface TLHTTP : NSObject <TLConnection> {
     mbedtls_net_context socket;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config config;
@@ -14,7 +16,6 @@
     int cursor, available, status;
     long long remaining, chunk;
     BOOL chunked, keepAlive;
-    NSTimeInterval idleSince;
     NSDictionary *headers;
     NSURL *url;
 }
@@ -23,6 +24,8 @@
 @property(nonatomic,readonly) NSDictionary *headers;
 + (TLHTTP *)open:(NSURL *)url method:(NSString *)method headers:(NSDictionary *)headers body:(NSData *)body;
 + (NSData *)fetch:(NSURL *)url headers:(NSDictionary *)headers body:(NSData *)body limit:(NSUInteger)limit;
++ (TLHTTP *)segment:(NSURL *)url headers:(NSDictionary *)headers pool:(TLConnectionPool *)pool;
+- (void)recycle:(TLConnectionPool *)pool;
 + (void)clearIdleConnections;
 + (NSUInteger)rootCertificateCount;
 - (int)read:(void *)bytes length:(int)length;

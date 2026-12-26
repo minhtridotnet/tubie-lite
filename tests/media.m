@@ -1,9 +1,89 @@
 #import "YouTube.h"
 #import "Diagnostics.h"
+#import "ConnectionPool.h"
 #include <assert.h>
 
 static TLJSON *parse(NSString *text) {
     return [TLJSON parse:[text dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
+@interface TestConnection : NSObject <TLConnection> {
+    NSURL *url;
+    BOOL complete, open;
+}
+- (id)initWithURL:(NSURL *)target complete:(BOOL)finished open:(BOOL)connected;
+@end
+
+@implementation TestConnection
+- (id)initWithURL:(NSURL *)target complete:(BOOL)finished open:(BOOL)connected {
+    if ((self = [super init])) {
+        url = [target retain];
+        complete = finished;
+        open = connected;
+    }
+    return self;
+}
+- (NSURL *)url { return url; }
+- (BOOL)canReuse { return complete; }
+- (BOOL)stillOpen { return open; }
+- (void)dealloc {
+    [url release];
+    [super dealloc];
+}
+@end
+
+static void checkConnections(void) {
+    TLConnectionPool *pool = [[[TLConnectionPool alloc] init] autorelease];
+    NSURL *first = [NSURL URLWithString:@"https://a.googlevideo.com/1.ts"];
+    NSURL *next = [NSURL URLWithString:@"https://a.googlevideo.com/2.ts"];
+    NSURL *other = [NSURL URLWithString:@"https://b.googlevideo.com/2.ts"];
+    TestConnection *socket = [[[TestConnection alloc] initWithURL:first complete:YES open:YES] autorelease];
+    [pool put:socket];
+    assert(![pool take:other]);
+    id reused = [pool take:next];
+    assert(reused == socket && ![pool take:next]);
+    [reused release];
+    [pool put:[[[TestConnection alloc] initWithURL:first complete:NO open:YES] autorelease]];
+    assert(![pool take:next]);
+    [pool put:[[[TestConnection alloc] initWithURL:first complete:YES open:NO] autorelease]];
+    assert(![pool take:next]);
+    [pool put:socket];
+    [pool clear];
+    assert(![pool take:next]);
+    [pool close];
+    [pool put:socket];
+    assert(![pool take:next]);
+}
+
+static void checkPlayback(void) {
+    assert(TLFinishOutcome(0, NO, YES, YES, YES) == TLCompleted);
+    assert(TLFinishOutcome(-1, NO, YES, YES, YES) == TLCompleted);
+    assert(TLFinishOutcome(2, NO, YES, YES, YES) == TLDismissed);
+    assert(TLFinishOutcome(1, NO, YES, YES, NO) == TLPlaybackError);
+    assert(TLFinishOutcome(-1, YES, YES, YES, NO) == TLPlaybackError);
+    assert(TLFinishOutcome(-1, NO, NO, NO, YES) == TLPlaybackError);
+    NSData *header = [NSData dataWithBytes:"\0\0\0\x18" "ftypisom" length:12];
+    assert(!TLMP4ProbeFailure(206, @"bytes 0-11/40000", header));
+    assert(TLMP4ProbeFailure(206, @"bytes 0-1023/40000", header));
+    assert(!TLMP4ProbeFailure(200, nil, header));
+    assert(TLMP4ProbeFailure(206, @"bytes 1-1023/40000", header));
+    assert(TLMP4ProbeFailure(403, nil, header));
+    assert(TLMP4ProbeFailure(200, nil, [NSMutableData dataWithLength:4]));
+    assert(TLMP4ProbeFailure(200, nil, [NSMutableData dataWithLength:1024]));
+    NSString *reason = nil;
+    TLJSON *json = parse(@"{\"streamingData\":{\"formats\":[{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.42001e,mp4a.40.2\",\"signatureCipher\":\"opaque\"}]}}");
+    assert(![TLProgressiveCandidates(json, &reason) count] && [reason isEqualToString:@"cipher only"]);
+    json = parse(@"{\"streamingData\":{\"formats\":[{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.64001e,mp4a.40.2\",\"url\":\"https://example.org/a\"}]}}");
+    assert(![TLProgressiveCandidates(json, &reason) count] && [reason isEqualToString:@"incompatible codecs"]);
+    json = parse(@"{\"streamingData\":{\"formats\":[{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.42001e,mp4a.40.2\",\"isEncrypted\":true,\"url\":\"https://example.org/a\"}]}}");
+    assert(![TLProgressiveCandidates(json, &reason) count] && [reason isEqualToString:@"protected"]);
+    NSArray *comments = TLReadComments(parse(@"["
+        "{\"commentEntityPayload\":{\"author\":{\"displayName\":\"Alice\"},\"properties\":{\"content\":{\"content\":\"One\"}}}},"
+        "{\"commentRenderer\":{\"authorText\":{\"simpleText\":\"Bob\"},\"contentText\":{\"runs\":[{\"text\":\"Two\"}]}}}]"));
+    assert([comments count] == 2);
+    assert([[[comments objectAtIndex:0] objectForKey:@"author"] isEqualToString:@"Alice"]);
+    assert([[[comments objectAtIndex:1] objectForKey:@"author"] isEqualToString:@"Bob"]);
+    assert([[[comments objectAtIndex:1] objectForKey:@"text"] isEqualToString:@"Two"]);
 }
 
 static void checkLog(void) {
@@ -105,6 +185,8 @@ int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     checkLog();
     checkPages();
+    checkPlayback();
+    checkConnections();
     assert([[TLThumbnailURL(@"abcdefghijk") absoluteString] isEqualToString:@"https://i.ytimg.com/vi/abcdefghijk/default.jpg"]);
     NSString *route = @"/abcd1234/";
     assert([TLProxyKey(@"/abcd1234/video.mp4", route) isEqualToString:@"video.mp4"]);

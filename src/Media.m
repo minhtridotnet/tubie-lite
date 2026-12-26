@@ -1,6 +1,7 @@
 #import "Media.h"
 #import "Transport.h"
 #include <math.h>
+#include <string.h>
 
 @implementation TLStream
 @synthesize url, audio, client, agent, format, variant, expires;
@@ -54,33 +55,75 @@ static BOOL compatible(NSString *codecs, BOOL external) {
     return video && audio;
 }
 
-NSURL *TLProgressive(TLJSON *json) {
+TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed) {
+    // MediaPlayer uses 0 for completion, 1 for failure and 2 for user exit.
+    if (reason == 2) return TLDismissed;
+    if (error || reason == 1) return TLPlaybackError;
+    if (reason == 0) return TLCompleted;
+    // The pre-3.2 notification has no finish reason.
+    if (ready && sentMedia) return TLCompleted;
+    return proxyFailed || !sentMedia ? TLPlaybackError : TLDismissed;
+}
+
+NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic) {
     int data = [json field:@"streamingData" in:1];
     int formats = [json field:@"formats" in:data];
-    int best = 0;
-    NSURL *result = nil;
+    NSMutableArray *urls = [NSMutableArray array], *ranks = [NSMutableArray array];
+    NSString *reason = @"absent";
     for (int f = [json first:formats]; f; f = [json next:f]) {
-        if ([[json string:[json field:@"itag" in:f]] intValue] != 18 ||
-            [json field:@"drmFamilies" in:f] || [json field:@"licenseInfos" in:f] ||
-            [[json string:[json field:@"isEncrypted" in:f]] boolValue]) continue;
+        if ([[json string:[json field:@"itag" in:f]] intValue] != 18) continue;
+        reason = @"protected";
+        if ([json field:@"drmFamilies" in:f] || [json field:@"licenseInfos" in:f] ||
+            [json field:@"drmTrackType" in:f] || [[json string:[json field:@"isEncrypted" in:f]] boolValue]) continue;
         NSString *mime = [json string:[json field:@"mimeType" in:f]];
-        if (![mime hasPrefix:@"video/mp4"]) continue;
         NSRange marker = [mime rangeOfString:@"codecs="];
-        if (marker.location == NSNotFound) continue;
+        reason = @"incompatible codecs";
+        if (![mime hasPrefix:@"video/mp4;"] || marker.location == NSNotFound) continue;
         NSString *codecs = [[mime substringFromIndex:NSMaxRange(marker)] stringByTrimmingCharactersInSet:
-                            [NSCharacterSet characterSetWithCharactersInString:@"\""]];
+                            [NSCharacterSet characterSetWithCharactersInString:@"\" "]];
         if (!compatible(codecs, NO)) continue;
+        int width = [[json string:[json field:@"width" in:f]] intValue];
+        int height = [[json string:[json field:@"height" in:f]] intValue];
+        reason = @"unsupported dimensions or frame rate";
+        if ((width > 0 && height > 0 ? MIN(width, height) : height) > 360 ||
+            [[json string:[json field:@"fps" in:f]] doubleValue] > 30.1) continue;
         int track = [json field:@"audioTrack" in:f];
         int rank = audioRank([json text:[json field:@"displayName" in:track]],
                              [[json string:[json field:@"audioIsOriginal" in:track]] boolValue],
                              [[json string:[json field:@"audioIsDefault" in:track]] boolValue]);
+        reason = @"excluded audio";
+        if (!rank) continue;
         NSString *link = [json string:[json field:@"url" in:f]];
-        if (rank > best && [link hasPrefix:@"https://"]) {
-            result = [NSURL URLWithString:link];
-            if (result) best = rank;
-        }
+        reason = [json field:@"signatureCipher" in:f] || [json field:@"cipher" in:f] ? @"cipher only" : @"missing direct URL";
+        if (![link hasPrefix:@"https://"]) continue;
+        NSURL *url = [NSURL URLWithString:link];
+        if (![url host] || [url user]) continue;
+        NSUInteger index = 0;
+        while (index < [ranks count] && [[ranks objectAtIndex:index] intValue] >= rank) index++;
+        [urls insertObject:url atIndex:index];
+        [ranks insertObject:[NSNumber numberWithInt:rank] atIndex:index];
     }
-    return result;
+    if (diagnostic) *diagnostic = [urls count] ? @"direct" : reason;
+    return urls;
+}
+
+NSURL *TLProgressive(TLJSON *json) {
+    NSArray *urls = TLProgressiveCandidates(json, NULL);
+    return [urls count] ? [urls objectAtIndex:0] : nil;
+}
+
+NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix) {
+    if (status != 200 && status != 206) return @"HTTP failure";
+    if (status == 206) {
+        if (![range hasPrefix:@"bytes 0-"]) return @"unexpected range";
+        NSArray *parts = [[range substringFromIndex:8] componentsSeparatedByString:@"/"];
+        if ([parts count] != 2 || [[parts objectAtIndex:0] longLongValue] != (long long)[prefix length]-1)
+            return @"unexpected range";
+    }
+    if ([prefix length] < 12) return @"short response";
+    const unsigned char *p = [prefix bytes];
+    if (memcmp(p+4, "ftyp", 4)) return @"missing MP4 header";
+    return nil;
 }
 
 static NSDictionary *attributes(NSString *line) {

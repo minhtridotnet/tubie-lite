@@ -4,7 +4,7 @@
 
 @protocol TLPlayerDelegate <NSObject>
 - (void)playbackReady;
-- (void)playbackEnded:(BOOL)error;
+- (void)playbackEnded:(TLPlaybackOutcome)outcome;
 @end
 
 @interface TLPlayer : UIView {
@@ -25,6 +25,7 @@
 }
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
 - (void)stop;
+- (void)clearConnections;
 - (void)showStats;
 - (BOOL)usingSystemFullscreen;
 @end

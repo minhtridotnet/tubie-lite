@@ -20,6 +20,10 @@
 @end
 
 NSURL *TLProgressive(TLJSON *json);
+NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic);
+NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix);
+typedef enum { TLCompleted, TLDismissed, TLPlaybackError } TLPlaybackOutcome;
+TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed);
 NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy);
 NSString *TLRewrite(NSString *playlist, NSURL *base, NSString *prefix, NSMutableDictionary *segments, BOOL legacy);
 NSString *TLPairPlaylist(NSString *video, NSURL *videoBase, NSString *audio, NSURL *audioBase,

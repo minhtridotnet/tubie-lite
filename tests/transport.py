@@ -222,7 +222,22 @@ def run(library, directory):
         path.write_bytes(data)
         inspect(path)
     delayed = video_without_clock(video, 126000, delay=1)
-    assert clocks(mux(delayed, audio, 1))[1:] == clocks(delayed)
+    # FFmpeg can space PCRs over several frames. Count actual PES starts before
+    # the first source PCR instead of assuming a clock on the second frame.
+    source = clocks(delayed)
+    assert source
+    before = 0
+    for i in range(0, len(delayed), 188):
+        packet = delayed[i:i+188]
+        if packet[1:3] != b"\x41\x00":
+            continue
+        if clocks(packet):
+            break
+        before += 1
+    assert before >= 1
+    output = clocks(mux(delayed, audio, 1))
+    assert [clock_base(p) for p in output[:before]] == [126000 + n*3600 for n in range(before)]
+    assert output[before:] == source
     dts = video_without_clock(video, 126000, use_dts=True)
     assert [clock_base(p) for p in clocks(mux(dts, audio, 1))] == [124200] + [126000 + n*3600 for n in range(1, 50)]
     wrap = (1 << 33) - 3600

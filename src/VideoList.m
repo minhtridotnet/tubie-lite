@@ -1,5 +1,28 @@
 #import "YouTube.h"
 
+static void collectComments(TLJSON *json, int node, NSMutableArray *items) {
+    if (!node || [items count] >= 40) return;
+    int payload = [json field:@"commentEntityPayload" in:node];
+    int legacy = [json field:@"commentRenderer" in:node];
+    if (payload || legacy) {
+        int content = payload ? [json field:@"content" in:[json field:@"properties" in:payload]] :
+                                [json field:@"contentText" in:legacy];
+        int author = payload ? [json field:@"displayName" in:[json field:@"author" in:payload]] :
+                               [json field:@"authorText" in:legacy];
+        NSString *text = [json text:content], *name = [json text:author];
+        if ([text length]) [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+            text, @"text", [name length] ? name : @"Unknown author", @"author", nil]];
+        return;
+    }
+    for (int i = [json first:node]; i; i = [json next:i]) collectComments(json, i, items);
+}
+
+NSArray *TLReadComments(TLJSON *json) {
+    NSMutableArray *items = [NSMutableArray array];
+    collectComments(json, 1, items);
+    return items;
+}
+
 BOOL TLVideoID(NSString *value) {
     return [value length] == 11 && [value rangeOfCharacterFromSet:
             [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"] invertedSet]].location == NSNotFound;

@@ -34,7 +34,11 @@ static NSString *escape(NSString *value) {
 
 static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile, NSString **agentOut) {
     NSString *agent = Safari, *version = @"2.20250312.04.00", *number = @"1", *device = @"", *extra = @"";
-    if ([profile isEqualToString:@"VISIONOS"]) {
+    if ([profile isEqualToString:@"TVHTML5_SIMPLY_EMBEDDED_PLAYER"]) {
+        version = @"2.0";
+        number = @"85";
+        extra = @",\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com\"}";
+    } else if ([profile isEqualToString:@"VISIONOS"]) {
         version = @"1.02";
         number = @"101";
         device = @",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"";
@@ -62,7 +66,7 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
     NSMutableDictionary *headers = [NSMutableDictionary dictionaryWithObjectsAndKeys:
         agent, @"User-Agent", number, @"X-YouTube-Client-Name", version, @"X-YouTube-Client-Version",
         @"https://www.youtube.com", @"Origin", @"en", @"Accept-Language", nil];
-    if ([profile isEqualToString:@"WEB_EMBEDDED_PLAYER"])
+    if ([profile hasSuffix:@"EMBEDDED_PLAYER"])
         [headers setObject:@"https://www.youtube.com/embed/" forKey:@"Referer"];
     NSString *visitorField = @"";
     @synchronized([TLJob class]) {
@@ -101,20 +105,6 @@ static NSString *commentToken(TLJSON *json, int node) {
         if (token) return token;
     }
     return nil;
-}
-
-static void commentText(TLJSON *json, int node, NSMutableArray *items) {
-    if (!node || [items count] >= 40) return;
-    int payload = [json field:@"commentEntityPayload" in:node];
-    int legacy = [json field:@"commentRenderer" in:node];
-    if (payload || legacy) {
-        int content = payload ? [json field:@"content" in:[json field:@"properties" in:payload]] :
-                                [json field:@"contentText" in:legacy];
-        NSString *text = [json text:content];
-        if ([text length]) [items addObject:text];
-        return;
-    }
-    for (int i = [json first:node]; i; i = [json next:i]) commentText(json, i, items);
 }
 
 static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
@@ -317,8 +307,7 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     if (action == TLComments) {
         TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, NULL);
         if (!j) return nil;
-        NSMutableArray *comments = [NSMutableArray array];
-        commentText(j, 1, comments);
+        NSArray *comments = TLReadComments(j);
         TLLog(@"comments count=%lu", (unsigned long)[comments count]);
         return comments;
     }
@@ -379,6 +368,7 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     NSMutableArray *fallbacks = [NSMutableArray array];
     NSString *params = [NSString stringWithFormat:@"\"videoId\":%@,\"contentCheckOk\":true,\"racyCheckOk\":true", quote(input)];
     NSArray *clients = [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", nil];
+    if (!forceHLS) clients = [[NSArray arrayWithObject:@"TVHTML5_SIMPLY_EMBEDDED_PLAYER"] arrayByAddingObjectsFromArray:clients];
     if (legacy) clients = [clients arrayByAddingObjectsFromArray:[NSArray arrayWithObjects:@"IOS", @"ANDROID", nil]];
     for (NSString *client in clients) {
         if ([self cancelled]) return nil;
@@ -388,8 +378,32 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
         int streaming = [json field:@"streamingData" in:1];
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
-        NSURL *mp4 = forceHLS ? nil : TLProgressive(json);
-        TLImportantLog(@"player client=%@ status=%@ progressive=%d hls=%d", client, status ?: @"missing", mp4 != nil, [hls length] > 0);
+        NSString *diagnostic = @"skipped";
+        NSArray *urls = forceHLS ? nil : TLProgressiveCandidates(json, &diagnostic);
+        TLImportantLog(@"player client=%@ status=%@ itag18=%@ hls=%d", client, status ?: @"missing", diagnostic, [hls length] > 0);
+        NSURL *mp4 = nil;
+        for (NSURL *url in urls) {
+            if ([self cancelled]) break;
+            NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent", @"bytes=0-1023", @"Range", nil];
+            TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
+            unsigned char bytes[1024];
+            int used = 0;
+            BOOL readFailed = NO;
+            while (used < (int)sizeof(bytes) && (http.status == 200 || http.status == 206) && ![self cancelled]) {
+                int n = [http read:bytes+used length:(int)sizeof(bytes)-used];
+                if (n < 0) readFailed = YES;
+                if (n <= 0) break;
+                used += n;
+            }
+            NSString *failure = readFailed ? @"read failed" :
+                TLMP4ProbeFailure(http.status, [http.headers objectForKey:@"content-range"],
+                                  [NSData dataWithBytes:bytes length:used]);
+            TLImportantLog(@"itag18 client=%@ HTTP=%d bytes=%d result=%@", client, http.status, used, failure ?: @"MP4");
+            if (!failure) {
+                mp4 = url;
+                break;
+            }
+        }
         TLStream *stream = [[TLStream alloc] init];
         stream.agent = agent;
         stream.client = client;
@@ -401,7 +415,7 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
             [page drain];
             return [stream autorelease];
         }
-        if ([hls hasPrefix:@"https://"]) {
+        if ([hls hasPrefix:@"https://"] && ![client isEqualToString:@"TVHTML5_SIMPLY_EMBEDDED_PLAYER"]) {
             stream.url = [NSURL URLWithString:hls];
             if (stream.url) [fallbacks addObject:stream];
         }

@@ -25,6 +25,43 @@ enum {
 - (void)toggleFullscreen;
 @end
 
+typedef enum { PlayIcon, PauseIcon, ExpandIcon, CollapseIcon } ControlIcon;
+
+static UIImage *controlImage(ControlIcon icon) {
+    static UIImage *images[4];
+    if (images[icon]) return images[icon];
+    CGSize size = CGSizeMake(20, 20);
+    if ([[UIScreen mainScreen] respondsToSelector:@selector(scale)]) UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    else UIGraphicsBeginImageContext(size);
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    CGContextSetRGBFillColor(context, 1, 1, 1, 1);
+    if (icon == PlayIcon) {
+        CGContextMoveToPoint(context, 3, 1);
+        CGContextAddLineToPoint(context, 18, 10);
+        CGContextAddLineToPoint(context, 3, 19);
+        CGContextFillPath(context);
+    } else if (icon == PauseIcon) {
+        CGContextFillRect(context, CGRectMake(3, 2, 5, 16));
+        CGContextFillRect(context, CGRectMake(12, 2, 5, 16));
+    } else {
+        for (int i = 0; i < 4; i++) {
+            CGContextSaveGState(context);
+            CGContextTranslateCTM(context, i & 1 ? 20 : 0, i & 2 ? 20 : 0);
+            CGContextScaleCTM(context, i & 1 ? -1 : 1, i & 2 ? -1 : 1);
+            if (icon == CollapseIcon) {
+                CGContextTranslateCTM(context, 10, 10);
+                CGContextScaleCTM(context, -1, -1);
+            }
+            CGContextFillRect(context, CGRectMake(1, 1, 7, 2));
+            CGContextFillRect(context, CGRectMake(1, 1, 2, 7));
+            CGContextRestoreGState(context);
+        }
+    }
+    images[icon] = [UIGraphicsGetImageFromCurrentImageContext() retain];
+    UIGraphicsEndImageContext();
+    return images[icon];
+}
+
 static NSString *clockText(double seconds) {
     if (!isfinite(seconds) || seconds < 0 || seconds > 3600000) return @"--:--";
     int value = (int)seconds;
@@ -107,7 +144,8 @@ static BOOL activateAudio(void) {
         controls = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
         controls.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
         [self addSubview:controls];
-        playButton = [self button:@"II" action:@selector(togglePlay)];
+        playButton = [self button:nil action:@selector(togglePlay)];
+        [playButton setImage:controlImage(PlayIcon) forState:UIControlStateNormal];
         NSInteger seconds = [[NSUserDefaults standardUserDefaults] integerForKey:@"SkipInterval"];
         back = [self button:[NSString stringWithFormat:@"-%ld", (long)seconds] action:@selector(skip:)];
         forward = [self button:[NSString stringWithFormat:@"+%ld", (long)seconds] action:@selector(skip:)];
@@ -115,7 +153,8 @@ static BOOL activateAudio(void) {
         back.tag = -seconds;
         forward.tag = seconds;
         back.enabled = forward.enabled = NO;
-        expand = [self button:@"+" action:@selector(toggleFullscreen)];
+        expand = [self button:nil action:@selector(toggleFullscreen)];
+        [expand setImage:controlImage(ExpandIcon) forState:UIControlStateNormal];
         slider = [[[UISlider alloc] initWithFrame:CGRectZero] autorelease];
         [controls addSubview:slider];
         [slider addTarget:self action:@selector(beginSeek) forControlEvents:UIControlEventTouchDown];
@@ -172,22 +211,25 @@ static NSError *playbackError(NSNotification *note) {
     if (note.object != movie) return;
     NSNumber *reason = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
     NSError *failure = playbackError(note);
-    BOOL dismissed = reason && [reason intValue] == MPMovieFinishReasonUserExited;
-    BOOL startupFailed = [proxy failed] || (!ready && !inlinePlayer && !reason && ![proxy sentMedia]);
-    BOOL error = !dismissed && (failure || [reason intValue] == MPMovieFinishReasonPlaybackError ||
-                 [[note userInfo] objectForKey:@"error"] != nil || startupFailed);
-    TLImportantLog(@"player finished reason=%d error=%d domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
-          reason ? [reason intValue] : -1, error, [failure domain] ?: @"none", (long)[failure code],
+    BOOL explicitError = failure || [[note userInfo] objectForKey:@"error"] != nil;
+    TLPlaybackOutcome outcome = TLFinishOutcome(reason ? [reason intValue] : -1, explicitError,
+                                                ready, [proxy sentMedia], [proxy failed]);
+    // Older fullscreen players omit the reason. An unrequested final VOD segment
+    // distinguishes an early exit from a natural end even after successful preload.
+    if (!reason && outcome == TLCompleted && [proxy endedEarly]) outcome = TLDismissed;
+    TLImportantLog(@"player finished reason=%d outcome=%@ domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
+          reason ? [reason intValue] : -1, outcome == TLCompleted ? @"completed" : outcome == TLDismissed ? @"dismissed" : @"error",
+          [failure domain] ?: @"none", (long)[failure code],
           ready, TLMillisSince(started), [proxy statistics]);
     [self stop];
-    [delegate playbackEnded:error];
+    [delegate playbackEnded:outcome];
 }
 
 - (void)stateChanged:(NSNotification *)note {
     TLLog(@"player state=%ld", (long)movie.playbackState);
     BOOL playing = movie.playbackState == MPMoviePlaybackStatePlaying;
     if (playing) [self markReady];
-    [playButton setTitle:playing ? @"II" : @">" forState:UIControlStateNormal];
+    [playButton setImage:controlImage(playing ? PauseIcon : PlayIcon) forState:UIControlStateNormal];
     [timer invalidate];
     timer = nil;
     if (playing) timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
@@ -293,7 +335,7 @@ static NSError *playbackError(NSNotification *note) {
         home = nil;
     }
     fullscreen = !fullscreen;
-    [expand setTitle:fullscreen ? @"-" : @"+" forState:UIControlStateNormal];
+    [expand setImage:controlImage(fullscreen ? CollapseIcon : ExpandIcon) forState:UIControlStateNormal];
     [self showControls];
 }
 
@@ -323,6 +365,10 @@ static NSError *playbackError(NSNotification *note) {
     }
 }
 
+- (void)clearConnections {
+    [proxy clearConnections];
+}
+
 - (void)stop {
     if (movie) TLImportantLog(@"player stop ready=%d proxy=%@", ready, [proxy statistics]);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -341,7 +387,7 @@ static NSError *playbackError(NSNotification *note) {
         TLImportantLog(@"audio deactivate=%ld", (long)result);
         audioActive = NO;
     }
-    if (proxy) lastStats = [[self statistics] copy];
+    if (proxy && !lastStats) lastStats = [[self statistics] copy];
     [proxy stop];
     [proxy release];
     proxy = nil;
