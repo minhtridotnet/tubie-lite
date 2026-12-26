@@ -2,6 +2,7 @@
 #import "YouTube.h"
 #import "Diagnostics.h"
 #import "HTTP.h"
+#import "Transport.h"
 #import "LogViewer.h"
 #include <sys/sysctl.h>
 
@@ -278,13 +279,18 @@ static UIImage *tabImage(NSString *title) {
         self.tableView.rowHeight = 44;
         [self setItems:[NSArray arrayWithObjects:@"5 seconds", @"10 seconds", @"15 seconds", @"30 seconds", @"60 seconds", nil]];
     } else if (page == About) {
-        UIDevice *device = [UIDevice currentDevice];
+        self.tableView.rowHeight = 52;
         NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSString *revision = [NSString stringWithUTF8String:TL_BUILD_ID];
+        if (![revision length]) revision = @"local";
+        if ([revision length] > 7) revision = [revision substringToIndex:7];
         [self setItems:[NSArray arrayWithObjects:
-            [NSString stringWithFormat:@"Tubie Lite %@", version], [NSString stringWithFormat:@"Commit %s", TL_BUILD_ID],
-            @"Author  Samcejko", @"Maintainer  minhtridotnet",
-            [NSString stringWithFormat:@"Device  %@ (%@)", device.model, hardwareModel()],
-            [NSString stringWithFormat:@"OS version  %@", device.systemVersion], nil]];
+            [NSArray arrayWithObjects:@"Version", [NSString stringWithFormat:@"%@ (%@)", version, revision], nil],
+            [NSArray arrayWithObjects:@"Author", @"Samcejko", nil],
+            [NSArray arrayWithObjects:@"Maintainer", @"minhtridotnet", nil],
+            [NSArray arrayWithObjects:@"Root Certificates", [NSString stringWithFormat:@"%lu", (unsigned long)[TLHTTP rootCertificateCount]], nil],
+            [NSArray arrayWithObjects:@"Device", [NSString stringWithFormat:@"%@ - iOS %@", hardwareModel(),
+                                   [UIDevice currentDevice].systemVersion], nil], nil]];
     } else if (page == Search) {
         search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
         search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -621,6 +627,7 @@ static UIImage *tabImage(NSString *title) {
         return;
     }
     if (job == playback) {
+        int failure = job.playbackFailure;
         [playback release];
         playback = nil;
         prepared = [result retain];
@@ -632,8 +639,11 @@ static UIImage *tabImage(NSString *title) {
             [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
             if (!prepared) {
                 unavailable = YES;
-                TLImportantLog(@"stream unavailable video=%@", input);
-                playbackAlert(@"No compatible video with sound is available. Please try again.");
+                TLImportantLog(@"stream unavailable video=%@ reason=%s", input, failure ? TLPairResult(failure) : "no compatible rendition");
+                NSString *reason = failure ?
+                    [NSString stringWithFormat:@"Unable to play this video (%s).", TLPairResult(failure)] :
+                    @"No compatible video with sound is available. Please try again.";
+                playbackAlert(reason);
                 playWhenReady = NO;
             }
         }
@@ -672,6 +682,7 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
+    if (page == Search && [[items objectAtIndex:path.row] isKindOfClass:[NSString class]]) return 44;
     if (page != Comments) return table.rowHeight;
     NSString *text = [items objectAtIndex:path.row];
     return MAX(44, [text sizeWithFont:[UIFont systemFontOfSize:15] constrainedToSize:CGSizeMake(table.bounds.size.width-30, 10000) lineBreakMode:UILineBreakModeWordWrap].height + 20);
@@ -684,9 +695,26 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    if (page == About) {
+        UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"about"];
+        if (!cell) {
+            cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"about"] autorelease];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = [UIFont boldSystemFontOfSize:17];
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+            cell.detailTextLabel.textAlignment = UITextAlignmentRight;
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.detailTextLabel.lineBreakMode = UILineBreakModeWordWrap;
+        }
+        NSArray *entry = [items objectAtIndex:path.row];
+        cell.textLabel.text = [entry objectAtIndex:0];
+        cell.detailTextLabel.text = [entry objectAtIndex:1];
+        return cell;
+    }
     UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"row"];
     if (!cell) cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"row"] autorelease];
-    cell.textLabel.font = [UIFont systemFontOfSize:15];
+    BOOL heading = page == Library || page == Settings || page == Interval || (page == Detail && path.section == 0);
+    cell.textLabel.font = heading ? [UIFont boldSystemFontOfSize:17] : [UIFont systemFontOfSize:15];
     cell.textLabel.numberOfLines = page == Comments ? 0 : 2;
     cell.detailTextLabel.text = nil;
     cell.imageView.image = nil;
@@ -695,17 +723,15 @@ static UIImage *tabImage(NSString *title) {
     cell.selectionStyle = UITableViewCellSelectionStyleBlue;
     if (page == Detail && path.section == 0) {
         cell.textLabel.text = [token length] ? @"Comments" : @"Comments unavailable";
+        if ([token length]) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        else cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
     id item = [items objectAtIndex:path.row];
     if ([item isKindOfClass:[NSString class]]) {
         cell.textLabel.text = item;
         if (page == Menu || page == Library) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        if (page == About) {
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.numberOfLines = 3;
-            cell.textLabel.font = [UIFont systemFontOfSize:14];
-        } else if (page == Interval) {
+        if (page == Interval) {
             if ([item intValue] == [defaults() integerForKey:@"SkipInterval"])
                 cell.accessoryType = UITableViewCellAccessoryCheckmark;
         } else if (page == Settings && ([item isEqualToString:@"About"] || [item isEqualToString:@"Diagnostic Log"] ||

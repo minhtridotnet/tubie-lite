@@ -17,12 +17,15 @@ typedef enum {
     NSTimeInterval queued;
     id result;
     NSArray *candidates;
+    int playbackFailure;
 }
 @property(nonatomic,readonly) TLAction action;
 @property(nonatomic,readonly) NSString *input;
+@property(nonatomic,readonly) int playbackFailure;
 + (TLJob *)start:(TLAction)action input:(NSString *)input delegate:(id<TLJobDelegate>)delegate;
 + (TLJob *)retry:(NSString *)input candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)delegate;
 - (void)cancel;
+- (BOOL)cancelled;
 @end
 
 BOOL TLVideoID(NSString *value);

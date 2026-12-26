@@ -1,14 +1,23 @@
 #ifndef TL_TRANSPORT_H
 #define TL_TRANSPORT_H
+#include <stdint.h>
+#include <stddef.h>
 
 typedef int (*TLReadBytes)(void *source, void *bytes, int length);
 typedef int (*TLWriteBytes)(void *destination, const void *bytes, int length);
 
 enum {
     TLPairTS = 1, TLPairPackedAAC = 2,
-    TLBadVideo = -1, TLBadAudio = -2, TLBadTiming = -3, TLWriteFailed = -4
+    TLBadVideo = -1, TLBadAudio = -2, TLBadTiming = -3, TLWriteFailed = -4,
+    TLMP4 = -5, TLUnknownContainer = -6, TLTruncated = -7, TLBadPacket = -8,
+    TLNoMap = -9, TLNoVideo = -10, TLNoAudio = -11, TLBadProfile = -12,
+    TLNoTimestamp = -13, TLNoClock = -14, TLVideoHTTP = -15, TLAudioHTTP = -16,
+    TLBadPlaylist = -17, TLEncrypted = -18, TLNoCombinedAudio = -19
 };
 
+int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio);
+int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime);
+int TLInspectTracks(const unsigned char *bytes, size_t length);
 // A null writer probes the first PES on each input. All timestamps use the 90 kHz clock.
 int TLCombine(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes, void *destination);
 const char *TLPairResult(int result);

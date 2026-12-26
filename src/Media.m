@@ -1,4 +1,5 @@
 #import "Media.h"
+#import "Transport.h"
 #include <math.h>
 
 @implementation TLStream
@@ -168,29 +169,8 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
     return [variants valueForKey:@"stream"];
 }
 
-// Inspect complete program map sections in the initial transport packets.
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length) {
-    for (NSUInteger offset = 0; offset + 188 <= length; offset += 188) {
-        const unsigned char *packet = bytes + offset;
-        if (packet[0] != 0x47 || !(packet[1] & 0x40) || !(packet[3] & 0x10)) continue;
-        unsigned pos = 4;
-        if (packet[3] & 0x20) pos += 1 + packet[4];
-        if (pos >= 188) continue;
-        pos += 1 + packet[pos];
-        if (pos + 12 > 188 || packet[pos] != 2 || !(packet[pos+1] & 0x80)) continue;
-        unsigned size = ((packet[pos+1] & 15) << 8) | packet[pos+2];
-        if (size < 13 || pos + 3 + size > 188) continue;
-        unsigned end = pos + 3 + size - 4;
-        pos += 12 + ((packet[pos+10] & 15) << 8) + packet[pos+11];
-        int tracks = 0;
-        while (pos + 5 <= end) {
-            if (packet[pos] == 0x1b) tracks |= TLTrackH264;
-            if (packet[pos] == 0x0f || packet[pos] == 0x11) tracks |= TLTrackAAC;
-            pos += 5 + ((packet[pos+3] & 15) << 8) + packet[pos+4];
-        }
-        if (pos == end && tracks) return tracks;
-    }
-    return 0;
+    return TLInspectTracks(bytes, length);
 }
 
 NSString *TLRewrite(NSString *text, NSURL *base, NSString *prefix, NSMutableDictionary *segments, BOOL legacy) {

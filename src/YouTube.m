@@ -121,39 +121,22 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     TLHTTP *http = [TLHTTP open:url method:@"GET" headers:[NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"] body:nil];
     if (base) *base = http.url;
     NSData *body = [http dataWithLimit:1024*1024];
+    if (!body) TLImportantLog(@"HLS playlist request failed HTTP=%d", http.status);
     return body ? [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] autorelease] : nil;
 }
 
-static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) {
+static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe, TLJob *job) {
     NSURL *base = nil;
     NSString *text = playlist(url, agent, &base);
+    if (!text) return TLVideoHTTP;
     NSMutableDictionary *segments = [NSMutableDictionary dictionary];
     NSString *rewritten = TLRewrite(text, base, @"", segments, legacy);
-    if (!rewritten || !probe) return rewritten != nil;
-    NSURL *first = nil;
+    if (!rewritten) return TLPlaylistFailure(text);
+    if (!probe) return 1;
     for (NSString *line in [rewritten componentsSeparatedByString:@"\n"]) {
-        if ([line hasSuffix:@".ts"]) {
-            first = [segments objectForKey:line];
-            break;
-        }
+        if ([line hasSuffix:@".ts"]) return TLProbeCombined([segments objectForKey:line], agent, job);
     }
-    if (!first) return NO;
-    NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent",
-                            @"bytes=0-16383", @"Range", nil];
-    TLHTTP *http = [TLHTTP open:first method:@"GET" headers:fields body:nil];
-    if (http.status != 200 && http.status != 206) return NO;
-    NSMutableData *prefix = [NSMutableData dataWithCapacity:16384];
-    unsigned char buffer[4096];
-    int tracks = 0;
-    while ([prefix length] < 16384 && !tracks) {
-        int n = [http read:buffer length:(int)MIN(sizeof(buffer), 16384-[prefix length])];
-        if (n <= 0) break;
-        [prefix appendBytes:buffer length:n];
-        tracks = TLTransportTracks([prefix bytes], [prefix length]);
-    }
-    TLImportantLog(@"HLS probe bytes=%lu H264=%d AAC=%d", (unsigned long)[prefix length],
-          (tracks & TLTrackH264) != 0, (tracks & TLTrackAAC) != 0);
-    return tracks == (TLTrackH264 | TLTrackAAC);
+    return TLBadPlaylist;
 }
 
 @interface TLJob ()
@@ -163,7 +146,7 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
 @end
 
 @implementation TLJob
-@synthesize action, input;
+@synthesize action, input, playbackFailure;
 
 + (TLJob *)start:(TLAction)kind input:(NSString *)value delegate:(id<TLJobDelegate>)target {
     return [self start:kind input:value candidates:nil delegate:target];
@@ -315,21 +298,33 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
 
 - (TLStream *)selectVariant:(NSArray *)variants {
     NSUInteger index = 0;
+    NSMutableDictionary *audioCache = [NSMutableDictionary dictionary];
     for (TLStream *variant in variants) {
         index++;
         if ([self cancelled]) return nil;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         BOOL paired = variant.legacy && variant.audio;
-        BOOL valid = paired ? TLProbePair(variant) :
-            validPlaylist(variant.url, variant.agent, legacy, variant.needsTrackProbe || legacy) &&
-            (!variant.audio || validPlaylist(variant.audio, variant.agent, NO, NO));
-        if (valid) {
+        int status = paired ? TLProbePair(variant, self, audioCache) :
+            validatePlaylist(variant.url, variant.agent, legacy, variant.needsTrackProbe || legacy, self);
+        if (status > 0 && !paired && variant.audio && ![self cancelled]) {
+            status = validatePlaylist(variant.audio, variant.agent, NO, NO, self);
+            if (status == TLVideoHTTP) status = TLAudioHTTP;
+        }
+        if ([self cancelled]) {
+            [pool drain];
+            return nil;
+        }
+        if (status > 0) {
             variant.alternatives = [variants subarrayWithRange:NSMakeRange(index, [variants count]-index)];
             TLImportantLog(@"HLS selected client=%@ format=%@ audio=%@", variant.client, variant.format,
                            paired ? @"local pair" : variant.audio ? @"separate" : @"combined");
-        } else TLImportantLog(@"HLS rejected client=%@ format=%@", variant.client, variant.format);
+        } else {
+            TLImportantLog(@"HLS rejected client=%@ format=%@ reason=%s", variant.client, variant.format, TLPairResult(status));
+            if (!playbackFailure || playbackFailure == TLBadPlaylist || status == TLMP4 || status == TLEncrypted)
+                playbackFailure = status;
+        }
         [pool drain];
-        if (valid) return variant;
+        if (status > 0) return variant;
     }
     return nil;
 }
@@ -376,6 +371,13 @@ static BOOL validPlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe) 
         NSURL *base = nil;
         NSString *master = playlist(source.url, source.agent, &base);
         NSArray *variants = TLVariants(master, base, legacy);
+        if (![variants count] && !playbackFailure) {
+            int reason = master ? TLPlaylistFailure(master) : TLVideoHTTP;
+            if (reason != TLBadPlaylist) {
+                playbackFailure = reason;
+                TLImportantLog(@"HLS client=%@ rejected master reason=%s", source.client, TLPairResult(reason));
+            }
+        }
         TLImportantLog(@"HLS client=%@ legacy=%d compatible variants=%lu", source.client, legacy, (unsigned long)[variants count]);
         for (TLStream *variant in variants) {
             variant.agent = source.agent;

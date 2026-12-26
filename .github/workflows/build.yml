@@ -25,7 +25,7 @@ jobs:
       - name: Test JSON, media selection, routes and diagnostics
         run: |
           clang -fno-objc-arc -fblocks -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Isrc tests/media.m src/Media.m src/JSON.m src/VideoList.m src/Diagnostics.m \
+            -Isrc tests/media.m src/Media.m src/Transport.c src/JSON.m src/VideoList.m src/Diagnostics.m \
             -framework Foundation -o /tmp/fixtures
           /tmp/fixtures
   build:

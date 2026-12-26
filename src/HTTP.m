@@ -10,6 +10,7 @@
 static mbedtls_x509_crt roots;
 static pthread_once_t initializeTLS = PTHREAD_ONCE_INIT;
 static BOOL ready;
+static NSUInteger rootCount;
 static NSMutableArray *idleConnections;
 
 static void loadRoots(void) {
@@ -21,12 +22,20 @@ static void loadRoots(void) {
     NSString *path = [[NSBundle mainBundle] pathForResource:@"cacert" ofType:@"pem"];
     NSMutableData *pem = [NSMutableData dataWithContentsOfFile:path];
     [pem appendBytes:"" length:1];
-    ready = mbedtls_x509_crt_parse(&roots, [pem bytes], [pem length]) >= 0 && roots.raw.len != 0;
+    if (mbedtls_x509_crt_parse(&roots, [pem bytes], [pem length]) >= 0) {
+        for (mbedtls_x509_crt *cert = &roots; cert && cert->raw.len; cert = cert->next) rootCount++;
+    }
+    ready = rootCount > 0;
     if (!ready) TLImportantLog(@"TLS trust store unavailable");
 }
 
 @implementation TLHTTP
 @synthesize status, headers, url;
+
++ (NSUInteger)rootCertificateCount {
+    pthread_once(&initializeTLS, loadRoots);
+    return rootCount;
+}
 
 - (id)init {
     if ((self = [super init])) {

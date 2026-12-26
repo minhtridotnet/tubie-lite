@@ -10,6 +10,8 @@ typedef struct {
     void *input;
     unsigned char packet[Packet];
     int pid, outputPID, counter, packed, available;
+    int clockPID, hasClock;
+    unsigned char clockPacket[Packet];
     int64_t time;
     unsigned rate, remainder;
 } Track;
@@ -28,6 +30,21 @@ const char *TLPairResult(int result) {
         case TLBadVideo: return "invalid H264 transport";
         case TLBadAudio: return "invalid AAC transport or missing timestamp";
         case TLBadTiming: return "audio/video timestamps out of sync";
+        case TLMP4: return "fragmented MP4 is unsupported";
+        case TLUnknownContainer: return "unrecognized media container";
+        case TLTruncated: return "truncated media response";
+        case TLBadPacket: return "invalid MPEG-TS packet";
+        case TLNoMap: return "missing MPEG-TS program map";
+        case TLNoVideo: return "missing H.264 video track";
+        case TLNoAudio: return "missing AAC audio track";
+        case TLBadProfile: return "unsupported H.264 profile";
+        case TLNoTimestamp: return "missing or invalid presentation timestamp";
+        case TLNoClock: return "missing MPEG-TS program clock";
+        case TLVideoHTTP: return "video request failed";
+        case TLAudioHTTP: return "audio request failed";
+        case TLBadPlaylist: return "incompatible HLS playlists";
+        case TLEncrypted: return "encrypted HLS is unsupported";
+        case TLNoCombinedAudio: return "no compatible audio in MPEG-TS";
         default: return "output interrupted";
     }
 }
@@ -93,29 +110,105 @@ static int payload(const unsigned char *packet) {
     return packet[3] & 0x10 ? offset : Packet;
 }
 
-static int findTrack(Track *track, int type) {
+typedef struct {
+    int video, audio, clock;
+} Program;
+
+static int packetPID(const unsigned char *p) {
+    return ((p[1] & 31) << 8) | p[2];
+}
+
+static int container(const unsigned char *p) {
+    if (p[0] == 0x47) return 1;
+    if (!memcmp(p+4, "ftyp", 4) || !memcmp(p+4, "styp", 4) ||
+        !memcmp(p+4, "moof", 4) || !memcmp(p+4, "sidx", 4)) return TLMP4;
+    return TLUnknownContainer;
+}
+
+static int firstPacket(Track *track) {
+    unsigned char *p = track->packet;
+    if (readExact(track, p, 8) != 1) return TLTruncated;
+    int result = container(p);
+    if (result < 0) return result;
+    return readExact(track, p+8, Packet-8) == 1 ? 1 : TLTruncated;
+}
+
+// Reassemble a PAT or PMT across payload packets. A PMT may arrive before the PAT.
+static int readProgram(Track *track, Program *program) {
+    unsigned char section[1024];
+    int used = 0, pid = -1, mapPID = -1, counter = 0;
     unsigned char *p = track->packet;
     for (int i = 0; i < 128; i++) {
-        if (i && readExact(track, p, Packet) != 1) return 0;
-        int pos = payload(p);
-        if (pos < 0) return 0;
-        if (!(p[1] & 0x40) || pos == Packet) continue;
-        pos += 1 + p[pos];
-        if (pos + 12 > Packet || p[pos] != 2 || !(p[pos+1] & 0x80)) continue;
-        int end = pos + 3 + ((p[pos+1] & 15) << 8) + p[pos+2];
-        if (end > Packet || end < pos + 16) return 0;
-        int pcr = ((p[pos+8] & 31) << 8) | p[pos+9];
-        pos += 12 + ((p[pos+10] & 15) << 8) + p[pos+11];
-        while (pos + 5 <= end-4) {
-            if (p[pos] == type) {
-                track->pid = ((p[pos+1] & 31) << 8) | p[pos+2];
-                return track->pid > 0 && track->pid < 8191 && (type != 0x1b || pcr == track->pid);
-            }
-            pos += 5 + ((p[pos+3] & 15) << 8) + p[pos+4];
+        if (i) {
+            int status = readExact(track, p, Packet);
+            if (status != 1) return status < 0 || used ? TLTruncated : TLNoMap;
         }
-        return 0;
+        int pos = payload(p), current = packetPID(p);
+        if (pos < 0) return TLBadPacket;
+        if (pos == Packet) continue;
+        if (p[1] & 0x40) {
+            if (current != 0 && mapPID >= 0 && current != mapPID) continue;
+            pos += 1 + p[pos];
+            if (pos >= Packet || p[pos] != (current == 0 ? 0 : 2)) continue;
+            used = 0;
+            pid = current;
+        } else if (pid != current || !used) continue;
+        else if ((p[3] & 15) != ((counter + 1) & 15)) return TLBadPacket;
+        counter = p[3] & 15;
+        int count = Packet - pos;
+        if (count > (int)sizeof(section)-used) count = (int)sizeof(section)-used;
+        memcpy(section+used, p+pos, count);
+        used += count;
+        if (used < 3) continue;
+        int size = 3 + ((section[1] & 15) << 8) + section[2];
+        if (!(section[1] & 0x80) || size < 12 || size > (int)sizeof(section)) return TLBadPacket;
+        if (used < size) continue;
+        used = 0;
+        int end = size-4;
+        if (!pid) {
+            for (int j = 8; j+4 <= end; j += 4) {
+                if (section[j] || section[j+1]) {
+                    mapPID = ((section[j+2] & 31) << 8) | section[j+3];
+                    break;
+                }
+            }
+            continue;
+        }
+        if (end < 12) return TLBadPacket;
+        program->clock = ((section[8] & 31) << 8) | section[9];
+        int posES = 12 + ((section[10] & 15) << 8) + section[11];
+        while (posES+5 <= end) {
+            int stream = ((section[posES+1] & 31) << 8) | section[posES+2];
+            if (stream <= 0 || stream >= 8191) return TLBadPacket;
+            if (section[posES] == 0x1b) program->video = stream;
+            if (section[posES] == 0x0f) program->audio = stream;
+            posES += 5 + ((section[posES+3] & 15) << 8) + section[posES+4];
+        }
+        return posES == end ? 1 : TLBadPacket;
     }
-    return 0;
+    return TLNoMap;
+}
+
+typedef struct {
+    const unsigned char *bytes;
+    size_t length;
+} Memory;
+
+static int readMemory(void *input, void *bytes, int length) {
+    Memory *memory = input;
+    if (memory->length < (size_t)length) return 0;
+    memcpy(bytes, memory->bytes, length);
+    memory->bytes += length;
+    memory->length -= length;
+    return length;
+}
+
+int TLInspectTracks(const unsigned char *bytes, size_t length) {
+    Memory input = {bytes, length};
+    Track track = {.read=readMemory, .input=&input};
+    Program program = {0};
+    if (firstPacket(&track) < 0 || readProgram(&track, &program) < 0) return 0;
+    return (program.video ? 1 : 0) | (program.audio ? 2 : 0);
 }
 
 static int64_t timestamp(const unsigned char *p) {
@@ -127,25 +220,44 @@ static int nextPacket(Track *track) {
     unsigned char *p = track->packet;
     for (;;) {
         int status = readExact(track, p, Packet);
-        if (status != 1) return status;
+        if (status != 1) return status < 0 ? TLTruncated : 0;
         int pos = payload(p);
-        if (pos < 0) return -1;
-        if (((p[1] & 31) << 8 | p[2]) != track->pid) continue;
-        if (!(p[1] & 0x40)) return track->available ? 1 : -1;
+        if (pos < 0) return TLBadPacket;
+        int pid = packetPID(p);
+        if (track->outputPID == VideoPID && pid == track->clockPID &&
+            (p[3] & 0x20) && p[4] >= 7 && (p[5] & 0x10)) {
+            track->hasClock = 1;
+            if (pid != track->pid || pos == Packet) {
+                // Carry the source PCR on the output video PID without its original payload.
+                p[1] &= 31;
+                p[3] = 0x20;
+                p[4] = 183;
+                p[5] &= 0x90;
+                memset(p+12, 0xff, Packet-12);
+                if (track->available) return 1;
+                memcpy(track->clockPacket, p, Packet);
+                continue;
+            }
+        }
+        if (pid != track->pid || pos == Packet) continue;
+        if (!(p[1] & 0x40)) {
+            if (track->available) return 1;
+            continue;
+        }
         if (pos + 14 > Packet || p[pos] || p[pos+1] || p[pos+2] != 1 ||
-            (track->outputPID == VideoPID ? (p[pos+3] & 0xf0) != 0xe0 : (p[pos+3] & 0xe0) != 0xc0) ||
-            !(p[pos+7] & 0x80) || p[pos+8] < 5 || pos+9+p[pos+8] > Packet) return -1;
+            (track->outputPID == VideoPID ? (p[pos+3] & 0xf0) != 0xe0 : (p[pos+3] & 0xe0) != 0xc0))
+            return TLBadPacket;
+        if (!(p[pos+7] & 0x80) || p[pos+8] < 5 || pos+9+p[pos+8] > Packet) return TLNoTimestamp;
         const unsigned char *pts = p+pos+9;
-        if (!(pts[0] & pts[2] & pts[4] & 1)) return -1;
+        if (!(pts[0] & pts[2] & pts[4] & 1)) return TLNoTimestamp;
         track->time = timestamp(pts);
         int start = pos+9+p[pos+8];
         if (!track->available && track->outputPID == AudioPID) {
-            if (start+2 > Packet || p[start] != 0xff || (p[start+1] & 0xf6) != 0xf0) return -1;
+            if (start+2 > Packet || p[start] != 0xff || (p[start+1] & 0xf6) != 0xf0) return TLBadAudio;
         } else if (track->outputPID == VideoPID) {
-            // Reject a conflicting SPS even when the master advertises a compatible profile.
             for (int i = start; i+4 < Packet; i++) {
                 if (!p[i] && !p[i+1] && p[i+2] == 1 && (p[i+3] & 31) == 7 &&
-                    p[i+4] != 66 && p[i+4] != 77) return -1;
+                    p[i+4] != 66 && p[i+4] != 77) return TLBadProfile;
             }
         }
         return 1;
@@ -234,14 +346,15 @@ static int writeFrame(Track *audio, Output *out) {
             pos += sizeof(pes)+7;
             first = 0;
         }
-        if (pos < Packet && readExact(audio, packet+pos, Packet-pos) != 1) return TLBadAudio;
+        if (pos < Packet && readExact(audio, packet+pos, Packet-pos) != 1) return TLTruncated;
         if (!emit(out, packet)) return TLWriteFailed;
         remaining -= count;
     }
     unsigned ticks = 1024*90000 + audio->remainder;
     audio->time = (audio->time + ticks/audio->rate) & ClockMask;
     audio->remainder = ticks % audio->rate;
-    return nextFrame(audio);
+    int next = nextFrame(audio);
+    return next < 0 ? TLBadAudio : next;
 }
 
 static int advance(Track *track, Output *out) {
@@ -263,33 +376,81 @@ static int64_t difference(int64_t a, int64_t b) {
     return (int64_t)((a-b+INT64_C(0x100000000)) & ClockMask) - INT64_C(0x100000000);
 }
 
+static int prepareVideo(Track *video, int requireAudio) {
+    Program program = {0};
+    int status = firstPacket(video);
+    if (status < 0) return status;
+    status = readProgram(video, &program);
+    if (status < 0) return status;
+    if (!program.video) return TLNoVideo;
+    if (requireAudio && !program.audio) return TLNoCombinedAudio;
+    video->pid = program.video;
+    video->clockPID = program.clock;
+    status = nextPacket(video);
+    if (status < 0) return status;
+    if (!status) return TLNoTimestamp;
+    if (video->clockPID != video->pid && !video->hasClock) return TLNoClock;
+    video->available = 1;
+    return 1;
+}
+
+static int prepareAudio(Track *audio, int64_t videoTime) {
+    if (readExact(audio, audio->packet, 10) != 1) return TLTruncated;
+    audio->packed = !memcmp(audio->packet, "ID3", 3);
+    if (audio->packed) {
+        if (!packedTimestamp(audio)) return TLNoTimestamp;
+        audio->available = nextFrame(audio);
+        if (audio->available <= 0) return TLBadAudio;
+    } else {
+        if (audio->packet[0] == 0xff && (audio->packet[1] & 0xf6) == 0xf0) return TLNoTimestamp;
+        int format = container(audio->packet);
+        if (format < 0) return format;
+        if (readExact(audio, audio->packet+10, Packet-10) != 1) return TLTruncated;
+        Program program = {0};
+        int status = readProgram(audio, &program);
+        if (status < 0) return status;
+        if (!program.audio) return TLNoAudio;
+        audio->pid = program.audio;
+        audio->available = nextPacket(audio);
+        if (audio->available <= 0) return audio->available ? audio->available : TLNoTimestamp;
+    }
+    int64_t skew = difference(videoTime, audio->time);
+    if (skew < -45000 || skew > 45000) return TLBadTiming;
+    return audio->packed ? TLPairPackedAAC : TLPairTS;
+}
+
+int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio) {
+    Track track = {.read=readBytes, .input=video, .outputPID=VideoPID};
+    int result = prepareVideo(&track, requireAudio);
+    if (result > 0) *time = track.time;
+    return result;
+}
+
+int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime) {
+    Track track = {.read=readBytes, .input=audio, .outputPID=AudioPID};
+    return prepareAudio(&track, videoTime);
+}
+
 int TLCombine(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes, void *destination) {
     Track v = {.read=readBytes, .input=video, .outputPID=VideoPID};
     Track a = {.read=readBytes, .input=audio, .outputPID=AudioPID};
     Output out = {.write=writeBytes, .destination=destination};
-    if (readExact(&v, v.packet, Packet) != 1 || !findTrack(&v, 0x1b) || nextPacket(&v) != 1) return TLBadVideo;
-    v.available = 1;
-    if (readExact(&a, a.packet, 10) != 1) return TLBadAudio;
-    a.packed = !memcmp(a.packet, "ID3", 3);
-    if (a.packed) {
-        if (!packedTimestamp(&a)) return TLBadAudio;
-        a.available = nextFrame(&a);
-    } else {
-        if (readExact(&a, a.packet+10, Packet-10) != 1 || !findTrack(&a, 0x0f)) return TLBadAudio;
-        a.available = nextPacket(&a);
-    }
-    if (a.available <= 0) return TLBadAudio;
-    int64_t skew = difference(v.time, a.time);
-    if (skew < -45000 || skew > 45000) return TLBadTiming;
-    int result = a.packed ? TLPairPackedAAC : TLPairTS;
-    if (!writeBytes) return result;
+    int result = prepareVideo(&v, 0);
+    if (result < 0) return result;
+    result = prepareAudio(&a, v.time);
+    if (result < 0 || !writeBytes) return result;
     if (!headers(&out)) return TLWriteFailed;
+    if (v.clockPacket[0]) {
+        v.clockPacket[1] = 1;
+        v.clockPacket[2] = 0;
+        v.clockPacket[3] = 0x2f;
+        if (!emit(&out, v.clockPacket)) return TLWriteFailed;
+    }
     while (v.available || a.available) {
         Track *track = !a.available || (v.available && difference(v.time,a.time) <= 0) ? &v : &a;
         track->available = advance(track, &out);
-        if (track->available < 0) return track->available == TLWriteFailed ? TLWriteFailed :
-                                          track == &v ? TLBadVideo : TLBadAudio;
-        skew = difference(v.time, a.time);
+        if (track->available < 0) return track->available;
+        int64_t skew = difference(v.time, a.time);
         if (skew < -90000 || skew > 90000) return TLBadTiming;
     }
     return flush(&out) ? result : TLWriteFailed;

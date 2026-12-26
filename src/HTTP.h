@@ -24,6 +24,7 @@
 + (TLHTTP *)open:(NSURL *)url method:(NSString *)method headers:(NSDictionary *)headers body:(NSData *)body;
 + (NSData *)fetch:(NSURL *)url headers:(NSDictionary *)headers body:(NSData *)body limit:(NSUInteger)limit;
 + (void)clearIdleConnections;
++ (NSUInteger)rootCertificateCount;
 - (int)read:(void *)bytes length:(int)length;
 - (NSData *)dataWithLimit:(NSUInteger)limit;
 @end
