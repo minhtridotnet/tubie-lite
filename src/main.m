@@ -100,7 +100,6 @@ static NSArray *destinations(void) {
 - (id)initVideo:(NSDictionary *)item;
 - (BOOL)isVideo;
 - (BOOL)inNativeFullscreen;
-- (BOOL)landscapePlayback;
 - (BOOL)opensFullscreen;
 - (void)resetLoop;
 @end
@@ -113,7 +112,6 @@ static NSArray *destinations(void) {
 - (void)open:(TLPage *)page;
 - (void)selectDestination:(NSUInteger)index;
 - (void)refreshLayout;
-- (BOOL)landscapePlayback;
 @end
 
 static TLApp *app(void) {
@@ -385,9 +383,9 @@ static UIImage *tabImage(NSString *title) {
                                    [UIDevice currentDevice].systemVersion], nil], nil]];
     } else if (page == Search) {
         search = [[[UITextField alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 24, 32)] autorelease];
-        search.borderStyle = UITextBorderStyleNone;
-        search.backgroundColor = [UIColor clearColor];
-        search.textColor = [UIColor whiteColor];
+        search.borderStyle = UITextBorderStyleRoundedRect;
+        search.backgroundColor = [UIColor whiteColor];
+        search.textColor = [UIColor blackColor];
         search.font = [UIFont systemFontOfSize:17];
         search.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
         search.clearButtonMode = UITextFieldViewModeWhileEditing;
@@ -428,10 +426,6 @@ static UIImage *tabImage(NSString *title) {
     return [player usingSystemFullscreen];
 }
 
-- (BOOL)landscapePlayback {
-    return [self inNativeFullscreen] && ![[video objectForKey:@"short"] boolValue];
-}
-
 - (BOOL)isVideo {
     return page == Detail;
 }
@@ -448,11 +442,10 @@ static UIImage *tabImage(NSString *title) {
     loop = NO;
 }
 
-- (void)restorePortrait {
+- (void)restoreStatusBar {
     if (pad()) return;
     UIApplication *application = [UIApplication sharedApplication];
     [application setStatusBarHidden:NO animated:NO];
-    [application setStatusBarOrientation:UIInterfaceOrientationPortrait animated:NO];
     if ([UIViewController respondsToSelector:@selector(attemptRotationToDeviceOrientation)])
         [UIViewController attemptRotationToDeviceOrientation];
     [app() refreshLayout];
@@ -547,9 +540,7 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)orientation {
-    if (pad()) return YES;
-    if ([app() landscapePlayback]) return UIInterfaceOrientationIsLandscape(orientation);
-    return orientation == UIInterfaceOrientationPortrait;
+    return pad() || orientation != UIInterfaceOrientationPortraitUpsideDown;
 }
 
 - (void)showRecentSearches {
@@ -734,11 +725,15 @@ static UIImage *tabImage(NSString *title) {
     if (!prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
         playWhenReady = YES;
         [self resolve];
-        if (!pad() && [self needsFullscreen]) {
-            play.hidden = poster.hidden = YES;
-            [playSpinner stopAnimating];
-            pendingNative = starting = YES;
-            if (![player start:nil video:input shortVideo:[[video objectForKey:@"short"] boolValue] delegate:self]) [self playbackEnded:TLPlaybackError];
+        if ([self needsFullscreen]) {
+            if (pad()) {
+                [player showLoadingForDelegate:self];
+            } else {
+                play.hidden = poster.hidden = YES;
+                [playSpinner stopAnimating];
+                pendingNative = starting = YES;
+                if (![player start:nil video:input delegate:self]) [self playbackEnded:TLPlaybackError];
+            }
         }
     } else [self startPrepared];
 }
@@ -761,12 +756,16 @@ static UIImage *tabImage(NSString *title) {
     poster.hidden = YES;
     [playSpinner startAnimating];
     retry = prepared.variant != nil;
-    BOOL started = [player start:prepared video:input shortVideo:[[video objectForKey:@"short"] boolValue] delegate:self];
+    BOOL started = [player start:prepared video:input delegate:self];
     if (!started) [self playbackEnded:TLPlaybackError];
 }
 
-- (float)loadingProgress {
-    return playback ? [playback progress] : prepared ? 1.0f : -1.0f;
+- (UIImage *)loadingThumbnail {
+    return poster.image ?: placeholder();
+}
+
+- (NSString *)loadingTitle {
+    return [video objectForKey:@"title"] ?: @"Loading video";
 }
 
 - (void)playbackReady {
@@ -781,12 +780,12 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)playbackEnded:(TLPlaybackOutcome)outcome {
     BOOL error = outcome == TLPlaybackError;
+    if (outcome == TLDismissed && (playWhenReady || pendingNative)) {
+        [self resetPlayback];
+        return;
+    }
     if (pendingNative) {
         pendingNative = starting = NO;
-        if (outcome == TLDismissed) {
-            [self resetPlayback];
-            return;
-        }
         retryDirect = YES;
         TLImportantLog(@"pending player ended, retrying resolved URL");
         if (prepared) [self startPrepared];
@@ -858,7 +857,7 @@ static UIImage *tabImage(NSString *title) {
             }
         } else if (prepared && playWhenReady) [self startPrepared];
         else {
-            if (pendingNative) [self resetPlayback];
+            if (pendingNative || playWhenReady) [self resetPlayback];
             [playSpinner stopAnimating];
             play.hidden = NO;
             [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
@@ -1164,13 +1163,6 @@ static UIImage *tabImage(NSString *title) {
             if ([previous isKindOfClass:[TLPage class]]) [previous resetLoop];
     }
     [stack pushViewController:page animated:![page opensFullscreen]];
-}
-
-- (BOOL)landscapePlayback {
-    if (pad()) return NO;
-    UINavigationController *stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
-    TLPage *top = (TLPage *)stack.topViewController;
-    return [top isKindOfClass:[TLPage class]] && [top landscapePlayback];
 }
 
 - (void)refreshLayout {

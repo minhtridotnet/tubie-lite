@@ -233,13 +233,16 @@ def run(library, directory):
         assert mux(video + padding*319, sound, 2) == normal
         assert mux(video, sound + padding*31, 2) == normal
     for damaged, reason in [(bytes(188) + video[:188], b"sync"),
+                            (b"\xff"*188 + video[:188], b"sync"),
                             (b"\x47\x01\x00\x90" + bytes(184), b"scrambled"),
                             (b"\x47\x81\x00\x10" + bytes(184), b"transport error"),
                             (b"\x47\x01\x00\x30\xff" + bytes(183), b"adaptation"),
                             (b"\x47\x41\x00\x10" + bytes(184), b"PES header")]:
         broken = Continuity()
         mux(video + damaged, sound, -8, state=broken)
-        assert not broken.valid and broken.packet_error == reason
+        assert not broken.valid and broken.packet_error == reason, (reason, broken.packet_error, broken.pid)
+        if reason == b"sync":
+            assert broken.pid == -1
 
     state = Continuity()
     first = mux(video, sound, 2, state=state, sequence=9)

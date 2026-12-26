@@ -252,16 +252,18 @@ static int packetError(Track *track, const char *reason, int offset) {
 
 // Only uniform stuffing after a complete packet can be treated as a clean end.
 static int paddingTail(Track *track, int size) {
-    unsigned char *p = track->packet;
+    const unsigned char *p = track->packet;
     int value = p[0];
     if (value != 0 && value != 0xff) return 0;
     for (int i = 1; i < size; i++) if (p[i] != value) return 0;
+    // Keep the original packet for diagnostics if the stuffing is followed by media.
+    unsigned char tail[Packet];
     int remaining = 4096;
     while (remaining > 0) {
-        int n = track->read(track->input, p, Packet);
+        int n = track->read(track->input, tail, Packet);
         if (!n) return 1;
         if (n < 0 || n > remaining) return 0;
-        for (int i = 0; i < n; i++) if (p[i] != value) return 0;
+        for (int i = 0; i < n; i++) if (tail[i] != value) return 0;
         remaining -= n;
     }
     return 0;

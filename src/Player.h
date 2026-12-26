@@ -4,8 +4,9 @@
 
 @protocol TLPlayerDelegate <NSObject>
 - (void)playbackReady;
-- (void)restorePortrait;
-- (float)loadingProgress;
+- (void)restoreStatusBar;
+- (UIImage *)loadingThumbnail;
+- (NSString *)loadingTitle;
 - (void)playbackEnded:(TLPlaybackOutcome)outcome;
 @end
 
@@ -21,15 +22,18 @@
     UISlider *slider;
     UILabel *timeLabel, *stats;
     NSTimer *timer, *loadingTimer;
-    UIView *loadingBar;
-    UIProgressView *progressBar;
+    UIView *loadingView;
+    UIImageView *loadingImage;
+    UILabel *loadingLabel;
     UIActivityIndicatorView *activity;
-    BOOL shortVideo;
+    UIButton *cancelButton;
+    UIProgressView *pausedProgress;
     CGRect smallFrame;
     BOOL inlinePlayer, seeking, fullscreen, ready, audioActive;
     NSTimeInterval started;
 }
-- (BOOL)start:(TLStream *)source video:(NSString *)video shortVideo:(BOOL)shortForm delegate:(id<TLPlayerDelegate>)target;
+- (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
+- (void)showLoadingForDelegate:(id<TLPlayerDelegate>)target;
 - (BOOL)publish:(TLStream *)source;
 - (void)stop;
 - (void)clearConnections;

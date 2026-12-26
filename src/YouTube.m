@@ -172,21 +172,6 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     @synchronized(self) { return cancelled; }
 }
 
-- (void)updateDownload:(long long)bytes total:(long long)size audio:(BOOL)audio {
-    @synchronized(self) {
-        downloaded[audio] = bytes;
-        total[audio] = size;
-    }
-}
-
-- (float)progress {
-    @synchronized(self) {
-        if (total[0] <= 0 || total[1] < 0) return -1;
-        long long size = total[0]+total[1];
-        return MIN(1.0f, (float)(downloaded[0]+downloaded[1])/size);
-    }
-}
-
 - (void)finish:(id)unused {
     if (![self cancelled]) [delegate job:self finished:result];
     [delegate release];

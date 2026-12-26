@@ -14,7 +14,6 @@ typedef enum {
     NSString *input;
     id<TLJobDelegate> delegate;
     BOOL forceHLS, cancelled, legacy, showShorts;
-    long long downloaded[2], total[2];
     NSTimeInterval queued;
     id result;
     NSArray *candidates;
@@ -31,8 +30,6 @@ typedef enum {
           excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)delegate;
 - (void)cancel;
 - (BOOL)cancelled;
-- (void)updateDownload:(long long)bytes total:(long long)size audio:(BOOL)audio;
-- (float)progress;
 @end
 
 NSString *TLDuration(NSString *seconds);

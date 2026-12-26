@@ -102,8 +102,6 @@ typedef struct {
     TLJob *job;
     int bytes;
     long readTime;
-    BOOL audio;
-    long long size;
 } PlaylistReader;
 
 static int readPlaylist(void *input, void *bytes, int length) {
@@ -112,10 +110,7 @@ static int readPlaylist(void *input, void *bytes, int length) {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     int n = [reader->http read:bytes length:length];
     reader->readTime += TLMillisSince(start);
-    if (n > 0) {
-        reader->bytes += n;
-        if (reader->size > 0) [reader->job updateDownload:reader->bytes total:reader->size audio:reader->audio];
-    }
+    if (n > 0) reader->bytes += n;
     return n;
 }
 
@@ -128,8 +123,7 @@ static TLPlaylist *loadPlaylist(NSURL *url, NSString *agent, TLJob *job, BOOL au
         TLImportantLog(@"HLS %@ playlist HTTP=%d", audio ? @"audio" : @"video", http.status);
         return nil;
     }
-    long long size = [[http.headers objectForKey:@"content-length"] longLongValue];
-    PlaylistReader reader = {http, job, 0, 0, audio, size};
+    PlaylistReader reader = {http, job, 0, 0};
     long headers = TLMillisSince(start);
     TLPlaylist *list = [TLPlaylist read:readPlaylist input:&reader base:http.url failure:failure];
     TLImportantLog(@"HLS %@ playlist bytes=%d segments=%lu download=%ldms parse=%ldms result=%s",
@@ -182,8 +176,6 @@ static TLPlaylist *loadPlaylist(NSURL *url, NSString *agent, TLJob *job, BOOL au
 int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     int status = 0, audioStatus = 0;
     BOOL paired = stream.legacy && stream.audio;
-    [job updateDownload:0 total:0 audio:NO];
-    [job updateDownload:0 total:stream.audio ? -1 : 0 audio:YES];
     TLAudioPlaylist *worker = nil;
     if (stream.audio) {
         worker = [[[TLAudioPlaylist alloc] init] autorelease];

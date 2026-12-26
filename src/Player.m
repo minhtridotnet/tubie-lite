@@ -17,12 +17,6 @@ enum {
 };
 #endif
 
-// The 3.1 fullscreen player has no public orientation property. Only use its
-// optional selector when the system player itself advertises it.
-@interface MPMoviePlayerController (TLLegacyOrientation)
-- (void)setOrientation:(UIInterfaceOrientation)orientation animated:(BOOL)animated;
-@end
-
 @interface TLPlayer ()
 - (void)update;
 - (void)showControls;
@@ -31,6 +25,7 @@ enum {
 - (void)toggleFullscreen;
 - (void)showLoading;
 - (void)hideLoading;
+- (void)updatePausedProgress;
 @end
 
 typedef enum { PlayIcon, PauseIcon, ExpandIcon, CollapseIcon } ControlIcon;
@@ -114,14 +109,13 @@ static BOOL activateAudio(void) {
     stats.frame = CGRectMake(8, 8, width-16, 88);
 }
 
-- (BOOL)start:(TLStream *)source video:(NSString *)video shortVideo:(BOOL)shortForm delegate:(id<TLPlayerDelegate>)target {
+- (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target {
     [self stop];
     started = [NSDate timeIntervalSinceReferenceDate];
     ready = NO;
     [lastStats release];
     lastStats = nil;
     delegate = target;
-    shortVideo = shortForm;
     stream = [source retain];
     videoID = [video copy];
     proxy = [[TLProxy alloc] init];
@@ -184,43 +178,41 @@ static BOOL activateAudio(void) {
         [self showControls];
         if (!source || [[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
     } else {
-        UIInterfaceOrientation orientation = shortVideo ? UIInterfaceOrientationPortrait : UIInterfaceOrientationLandscapeRight;
-        [[UIApplication sharedApplication] setStatusBarOrientation:orientation animated:NO];
-        if ([movie respondsToSelector:@selector(setOrientation:animated:)])
-            [movie setOrientation:orientation animated:NO];
         [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
     [movie play];
-    if ([self usingSystemFullscreen] && !ready) [self showLoading];
+    if ((fullscreen || [self usingSystemFullscreen]) && !ready) [self showLoading];
     return YES;
 }
 
-- (void)loadingTick:(NSTimer *)sender {
+- (UIView *)fullscreenHost {
     UIApplication *application = [UIApplication sharedApplication];
     UIWindow *window = [application keyWindow];
     for (UIWindow *candidate in application.windows) {
         if (!candidate.hidden && candidate.windowLevel < UIWindowLevelAlert &&
             candidate.windowLevel >= window.windowLevel) window = candidate;
     }
-    if (!window || !loadingBar) return;
-    UIView *root = window;
     if ([window respondsToSelector:@selector(rootViewController)] && window.rootViewController)
-        root = window.rootViewController.view;
-    if (loadingBar.superview != root) [root addSubview:loadingBar];
-    if ([root.subviews lastObject] != loadingBar) [root bringSubviewToFront:loadingBar];
-    CGFloat width = root.bounds.size.width;
-    CGFloat inset = 0;
-    if (!application.statusBarHidden && root == window) {
-        CGRect frame = application.statusBarFrame;
-        inset = MIN(frame.size.width, frame.size.height);
-    }
-    loadingBar.frame = CGRectMake(0, inset, width, 44);
-    progressBar.frame = CGRectMake(83, 17, MAX(0, width-98), 10);
-    activity.center = CGPointMake(96, 22);
-    float value = [delegate loadingProgress];
-    progressBar.hidden = value < 0;
-    activity.hidden = value >= 0;
-    if (value >= 0) progressBar.progress = value;
+        return window.rootViewController.view;
+    return window;
+}
+
+- (void)loadingTick:(NSTimer *)sender {
+    UIView *root = [self fullscreenHost];
+    if (!root || !loadingView) return;
+    if (loadingView.superview != root) [root addSubview:loadingView];
+    if ([root.subviews lastObject] != loadingView) [root bringSubviewToFront:loadingView];
+    loadingView.frame = root.bounds;
+    loadingImage.frame = loadingView.bounds;
+    CGFloat width = root.bounds.size.width, height = root.bounds.size.height;
+    UIImage *image = [delegate loadingThumbnail];
+    if (loadingImage.image != image) loadingImage.image = image;
+    NSString *title = [delegate loadingTitle];
+    if (![loadingLabel.text isEqualToString:title]) loadingLabel.text = title;
+    CGFloat center = floor(height/2);
+    loadingLabel.frame = CGRectMake(20, center-88, MAX(0, width-40), 64);
+    activity.center = CGPointMake(width/2, center);
+    cancelButton.frame = CGRectMake((width-100)/2, center+36, 100, 42);
 }
 
 - (void)cancelLoading {
@@ -229,20 +221,39 @@ static BOOL activateAudio(void) {
     [target playbackEnded:TLDismissed];
 }
 
+- (void)showLoadingForDelegate:(id<TLPlayerDelegate>)target {
+    delegate = target;
+    ready = NO;
+    [self showLoading];
+}
+
 - (void)showLoading {
-    if (loadingBar || ready || UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) return;
-    loadingBar = [[UIView alloc] initWithFrame:CGRectZero];
-    loadingBar.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.9];
-    UIButton *done = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    done.frame = CGRectMake(8, 5, 64, 34);
-    [done setTitle:@"Done" forState:UIControlStateNormal];
-    [done addTarget:self action:@selector(cancelLoading) forControlEvents:UIControlEventTouchUpInside];
-    [loadingBar addSubview:done];
-    progressBar = [[[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault] autorelease];
-    [loadingBar addSubview:progressBar];
-    activity = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite] autorelease];
-    [loadingBar addSubview:activity];
+    if (loadingView || ready) return;
+    loadingView = [[UIView alloc] initWithFrame:CGRectZero];
+    loadingView.backgroundColor = [UIColor blackColor];
+    loadingView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    loadingImage = [[[UIImageView alloc] initWithFrame:loadingView.bounds] autorelease];
+    loadingImage.contentMode = UIViewContentModeScaleAspectFill;
+    loadingImage.clipsToBounds = YES;
+    loadingImage.alpha = 0.35;
+    loadingImage.autoresizingMask = loadingView.autoresizingMask;
+    [loadingView addSubview:loadingImage];
+    loadingLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+    loadingLabel.font = [UIFont boldSystemFontOfSize:17];
+    loadingLabel.numberOfLines = 3;
+    loadingLabel.textAlignment = UITextAlignmentCenter;
+    loadingLabel.textColor = [UIColor whiteColor];
+    loadingLabel.backgroundColor = [UIColor clearColor];
+    [loadingView addSubview:loadingLabel];
+    activity = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
+    activity.backgroundColor = [UIColor clearColor];
+    activity.opaque = NO;
+    [loadingView addSubview:activity];
     [activity startAnimating];
+    cancelButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    [cancelButton setTitle:@"Cancel" forState:UIControlStateNormal];
+    [cancelButton addTarget:self action:@selector(cancelLoading) forControlEvents:UIControlEventTouchUpInside];
+    [loadingView addSubview:cancelButton];
     loadingTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(loadingTick:) userInfo:nil repeats:YES];
     [self loadingTick:nil];
 }
@@ -250,11 +261,33 @@ static BOOL activateAudio(void) {
 - (void)hideLoading {
     [loadingTimer invalidate];
     loadingTimer = nil;
-    [loadingBar removeFromSuperview];
-    [loadingBar release];
-    loadingBar = nil;
+    [loadingView removeFromSuperview];
+    [loadingView release];
+    loadingView = nil;
+    loadingImage = nil;
+    loadingLabel = nil;
     activity = nil;
-    progressBar = nil;
+    cancelButton = nil;
+}
+
+- (void)updatePausedProgress {
+    BOOL paused = inlinePlayer && [self usingSystemFullscreen] && movie.playbackState == MPMoviePlaybackStatePaused;
+    if (!paused || !slider.enabled || !ready) {
+        [pausedProgress removeFromSuperview];
+        [pausedProgress release];
+        pausedProgress = nil;
+        return;
+    }
+    UIView *root = [self fullscreenHost];
+    if (!pausedProgress) {
+        pausedProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+        pausedProgress.userInteractionEnabled = NO;
+        pausedProgress.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    }
+    if (pausedProgress.superview != root) [root addSubview:pausedProgress];
+    if ([root.subviews lastObject] != pausedProgress) [root bringSubviewToFront:pausedProgress];
+    pausedProgress.frame = CGRectMake(16, root.bounds.size.height-15, MAX(0, root.bounds.size.width-32), 10);
+    pausedProgress.progress = slider.value;
 }
 
 - (BOOL)publish:(TLStream *)source {
@@ -288,6 +321,7 @@ static NSError *playbackError(NSNotification *note) {
     MPMovieLoadState state = movie.loadState;
     TLLog(@"player load state=%lu", (unsigned long)state);
     if (state & (MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK)) [self markReady];
+    if (movie.playbackState == MPMoviePlaybackStatePaused) [self update];
 }
 
 - (void)finished:(NSNotification *)note {
@@ -333,6 +367,7 @@ static NSError *playbackError(NSNotification *note) {
     if (!seeking) slider.value = slider.enabled && isfinite(position) ? position/duration : 0;
     timeLabel.text = [NSString stringWithFormat:@"%@ / %@", clockText(position), slider.enabled ? clockText(duration) : @"Live"];
     if (stats) stats.text = [self statistics];
+    [self updatePausedProgress];
 }
 
 - (void)togglePlay {
@@ -359,7 +394,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)hideControls {
-    if (!seeking) controls.hidden = YES;
+    if (!seeking && movie.playbackState != MPMoviePlaybackStatePaused) controls.hidden = YES;
 }
 
 - (void)showControls {
@@ -386,23 +421,23 @@ static NSError *playbackError(NSNotification *note) {
     controls.hidden = YES;
     stats.hidden = YES;
     movie.controlStyle = MPMovieControlStyleFullscreen;
-    UIInterfaceOrientation orientation = shortVideo ? UIInterfaceOrientationPortrait : UIInterfaceOrientationLandscapeRight;
-    [[UIApplication sharedApplication] setStatusBarOrientation:orientation animated:NO];
     if ([UIViewController respondsToSelector:@selector(attemptRotationToDeviceOrientation)])
         [UIViewController attemptRotationToDeviceOrientation];
     if (!ready) [self showLoading];
-    TLImportantLog(@"player native fullscreen entered short=%d orientation=%d", shortVideo, (int)orientation);
+    [self updatePausedProgress];
+    TLImportantLog(@"player native fullscreen entered");
 }
 
 - (void)exitedFullscreen:(NSNotification *)note {
     [self hideLoading];
     fullscreen = NO;
+    [self updatePausedProgress];
     movie.controlStyle = MPMovieControlStyleNone;
     tap.hidden = NO;
     stats.hidden = NO;
     [self showControls];
     TLImportantLog(@"player native fullscreen exited");
-    [delegate restorePortrait];
+    [delegate restoreStatusBar];
     if (!stream) {
         id<TLPlayerDelegate> target = delegate;
         [self stop];
@@ -426,6 +461,7 @@ static NSError *playbackError(NSNotification *note) {
         [root addSubview:self];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     } else {
+        [self hideLoading];
         [home addSubview:self];
         self.frame = smallFrame;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -482,6 +518,7 @@ static NSError *playbackError(NSNotification *note) {
     [movie stop];
     [movie release];
     movie = nil;
+    [self updatePausedProgress];
     if (audioActive) {
         OSStatus result = AudioSessionSetActive(FALSE);
         TLImportantLog(@"audio deactivate=%ld", (long)result);
@@ -504,7 +541,7 @@ static NSError *playbackError(NSNotification *note) {
     slider = nil;
     timeLabel = nil;
     seeking = NO;
-    if (restore) [delegate restorePortrait];
+    if (restore) [delegate restoreStatusBar];
     delegate = nil;
 }
 
