@@ -144,6 +144,28 @@ def video_without_clock(video, first, use_dts=False, delay=0):
     return bytes(result)
 
 
+class Continuity(c.Structure):
+    _fields_ = [
+        ("valid", c.c_int), ("video_counter", c.c_int), ("audio_counter", c.c_int),
+        ("table_counter", c.c_int), ("sequence", c.c_int64), ("next_audio", c.c_int64),
+        ("first_audio", c.c_int64), ("adjustment", c.c_int64), ("rate", c.c_uint),
+        ("remainder", c.c_uint), ("frames", c.c_uint), ("packet_error", c.c_char_p),
+        ("pid", c.c_int), ("adaptation", c.c_int), ("payload_offset", c.c_int),
+        ("video_pid", c.c_int), ("audio_pid", c.c_int),
+    ]
+
+
+def audio_timestamps(data):
+    for i in range(0, len(data), 188):
+        packet = data[i:i+188]
+        if packet[1:3] != b"\x41\x01":
+            continue
+        pos = 5 + packet[4] if packet[3] & 32 else 4
+        pts = packet[pos+9:pos+14]
+        assert packet[pos:pos+4] == b"\0\0\1\xc0"
+        yield ((pts[0] & 14) << 29) | (pts[1] << 22) | ((pts[2] & 254) << 14) | (pts[3] << 7) | (pts[4] >> 1)
+
+
 def run(library, directory):
     video, audio, frames = generate(directory)
     callback = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int)
@@ -151,10 +173,13 @@ def run(library, directory):
     combine = transport.TLCombine
     combine.argtypes = [callback, c.c_void_p, c.c_void_p, callback, c.c_void_p]
     combine.restype = c.c_int
+    segment = transport.TLCombineSegment
+    segment.argtypes = combine.argtypes + [c.POINTER(Continuity), c.c_int64, c.c_int]
+    segment.restype = c.c_int
     transport.TLProbeVideo.argtypes = [callback, c.c_void_p, c.POINTER(c.c_int64), c.c_int]
     transport.TLProbeAudio.argtypes = [callback, c.c_void_p, c.c_int64]
 
-    def mux(left, right, expected, probe=False):
+    def mux(left, right, expected, probe=False, state=None, sequence=0, discontinuity=False):
         inputs = [io.BytesIO(left), io.BytesIO(right)]
         output = io.BytesIO()
 
@@ -169,7 +194,10 @@ def run(library, directory):
             output.write(c.string_at(buffer, count))
             return 1
 
-        result = combine(read, 1, 2, callback() if probe else write, None)
+        if state is None:
+            result = combine(read, 1, 2, callback() if probe else write, None)
+        else:
+            result = segment(read, 1, 2, write, None, c.byref(state), sequence, discontinuity)
         assert result == expected, (result, expected)
         if probe:
             assert not output.tell()
@@ -198,6 +226,39 @@ def run(library, directory):
         path = directory / "paired.ts"
         path.write_bytes(data)
         inspect(path)
+    sound = packed_audio(frames, 126000)
+    normal = mux(video, sound, 2)
+    for padding in (b"\0", b"\xff"):
+        assert mux(video + padding*188, sound, 2) == normal
+        assert mux(video + padding*319, sound, 2) == normal
+        assert mux(video, sound + padding*31, 2) == normal
+    for damaged, reason in [(bytes(188) + video[:188], b"sync"),
+                            (b"\x47\x01\x00\x90" + bytes(184), b"scrambled"),
+                            (b"\x47\x81\x00\x10" + bytes(184), b"transport error"),
+                            (b"\x47\x01\x00\x30\xff" + bytes(183), b"adaptation"),
+                            (b"\x47\x41\x00\x10" + bytes(184), b"PES header")]:
+        broken = Continuity()
+        mux(video + damaged, sound, -8, state=broken)
+        assert not broken.valid and broken.packet_error == reason
+
+    state = Continuity()
+    first = mux(video, sound, 2, state=state, sequence=9)
+    assert state.valid and state.frames == len(list(audio_timestamps(first)))
+    next_pts = state.next_audio
+    second_video = video_without_clock(video, next_pts)
+    second = mux(second_video, packed_audio(frames, next_pts+1), 2, state=state, sequence=10)
+    assert state.adjustment == -1 and next(audio_timestamps(second)) == next_pts
+    check_packets(first + second)
+    assert second[3] & 15 == 1
+    assert first[2*188+5] & 128 and not second[2*188+5] & 128
+    for number, reset, jitter in [(11, False, 500), (13, False, 1), (14, True, 1)]:
+        pts = state.next_audio
+        data = mux(video_without_clock(video, pts), packed_audio(frames, pts+jitter), 2,
+                   state=state, sequence=number, discontinuity=reset)
+        assert not state.adjustment and next(audio_timestamps(data)) == pts+jitter
+        if number != 11:
+            assert data[2*188+5] & 128 and not data[3] & 15
+        check_packets(data)
     mux(video, packed_audio(frames, 900000), -3, True)
     mux(video, frames, -13, True)
     mux(video, audio[:-1], -7)

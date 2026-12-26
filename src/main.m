@@ -71,7 +71,7 @@ static NSArray *destinations(void) {
     return [NSArray arrayWithObjects:@"Home", Channels, @"Shorts", @"Search", @"Library", nil];
 }
 
-@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate, UIAlertViewDelegate> {
+@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UITextFieldDelegate, UIAlertViewDelegate> {
     Page page;
     NSString *input, *token, *query;
     NSMutableDictionary *video;
@@ -83,13 +83,14 @@ static NSArray *destinations(void) {
     TLJob *request, *playback;
     TLPlayer *player;
     UIImageView *poster;
-    UISearchBar *search;
+    UITextField *search;
+    BOOL searchIncludesShorts;
     UIButton *play;
     TLStream *prepared;
     UIActivityIndicatorView *spinner, *playSpinner;
     UILabel *message;
     UIButton *retryButton;
-    UILabel *titleLabel, *descriptionLabel;
+    UILabel *titleLabel, *subtitleLabel, *descriptionLabel;
     UIPopoverController *popover;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
     BOOL loop, replay;
@@ -99,6 +100,7 @@ static NSArray *destinations(void) {
 - (id)initVideo:(NSDictionary *)item;
 - (BOOL)isVideo;
 - (BOOL)inNativeFullscreen;
+- (BOOL)landscapePlayback;
 - (BOOL)opensFullscreen;
 - (void)resetLoop;
 @end
@@ -111,6 +113,7 @@ static NSArray *destinations(void) {
 - (void)open:(TLPage *)page;
 - (void)selectDestination:(NSUInteger)index;
 - (void)refreshLayout;
+- (BOOL)landscapePlayback;
 @end
 
 static TLApp *app(void) {
@@ -342,6 +345,7 @@ static UIImage *tabImage(NSString *title) {
     [self cancelRequest];
     [self resetPages];
     if (action == TLSearch) {
+        searchIncludesShorts = [defaults() boolForKey:@"ShowShortsInSearch"];
         [self clearImages];
         [self setItems:nil];
     }
@@ -360,7 +364,7 @@ static UIImage *tabImage(NSString *title) {
         NSMutableArray *rows = [NSMutableArray arrayWithObject:@"Start Automatically"];
         if ([MPMoviePlayerController instancesRespondToSelector:@selector(view)])
             [rows addObject:@"Start in Fullscreen"];
-        [rows addObjectsFromArray:[NSArray arrayWithObjects:@"Skip Interval", @"Force HLS (144p\u2013360p)",
+        [rows addObjectsFromArray:[NSArray arrayWithObjects:@"Show Shorts in Search", @"Skip Interval", @"Force HLS (144p\u2013360p)",
                                   @"Diagnostic Log", @"About", nil]];
         [self setItems:rows];
     } else if (page == Interval) {
@@ -380,7 +384,17 @@ static UIImage *tabImage(NSString *title) {
             [NSArray arrayWithObjects:@"Device", [NSString stringWithFormat:@"%@ - iOS %@", hardwareModel(),
                                    [UIDevice currentDevice].systemVersion], nil], nil]];
     } else if (page == Search) {
-        search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
+        search = [[[UITextField alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 24, 32)] autorelease];
+        search.borderStyle = UITextBorderStyleNone;
+        search.backgroundColor = [UIColor clearColor];
+        search.textColor = [UIColor whiteColor];
+        search.font = [UIFont systemFontOfSize:17];
+        search.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+        search.clearButtonMode = UITextFieldViewModeWhileEditing;
+        search.returnKeyType = UIReturnKeySearch;
+        search.enablesReturnKeyAutomatically = NO;
+        search.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        [search addTarget:self action:@selector(searchChanged:) forControlEvents:UIControlEventEditingChanged];
         search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         search.text = query;
         search.delegate = self;
@@ -412,6 +426,10 @@ static UIImage *tabImage(NSString *title) {
 
 - (BOOL)inNativeFullscreen {
     return [player usingSystemFullscreen];
+}
+
+- (BOOL)landscapePlayback {
+    return [self inNativeFullscreen] && ![[video objectForKey:@"short"] boolValue];
 }
 
 - (BOOL)isVideo {
@@ -448,6 +466,8 @@ static UIImage *tabImage(NSString *title) {
     if (page == Local) [self setItems:library(input)];
     else if (page == Settings) [self.tableView reloadData];
     else if (page == Search && ![search.text length]) [self showRecentSearches];
+    else if (page == Search && [query length] && searchIncludesShorts != [defaults() boolForKey:@"ShowShortsInSearch"])
+        [self load:TLSearch value:query];
     else if (page == Detail) {
         [self layoutDetail];
         if (!playback && !prepared && !starting && !unavailable && !replay) [self resolve];
@@ -491,6 +511,7 @@ static UIImage *tabImage(NSString *title) {
     message = nil;
     retryButton = nil;
     titleLabel = nil;
+    subtitleLabel = nil;
     descriptionLabel = nil;
     if (search) {
         search.delegate = nil;
@@ -526,7 +547,9 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)orientation {
-    return pad() || orientation == UIInterfaceOrientationPortrait;
+    if (pad()) return YES;
+    if ([app() landscapePlayback]) return UIInterfaceOrientationIsLandscape(orientation);
+    return orientation == UIInterfaceOrientationPortrait;
 }
 
 - (void)showRecentSearches {
@@ -534,27 +557,14 @@ static UIImage *tabImage(NSString *title) {
     [self setItems:library(RecentSearches)];
 }
 
-- (void)enableSearchKey:(UIView *)view {
-    if ([view isKindOfClass:[UITextField class]]) {
-        UITextField *field = (UITextField *)view;
-        field.enablesReturnKeyAutomatically = NO;
-        field.returnKeyType = UIReturnKeySearch;
-    }
-    for (UIView *child in view.subviews) [self enableSearchKey:child];
-}
-
-- (void)searchBarTextDidBeginEditing:(UISearchBar *)bar {
-    [self enableSearchKey:bar];
-}
-
-- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
+- (void)searchChanged:(UITextField *)field {
+    NSString *text = field.text;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [query release];
     query = nil;
     [self cancelRequest];
     [self resetPages];
     [self clearImages];
-    [self enableSearchKey:bar];
     if (![[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length]) {
         [self showRecentSearches];
         return;
@@ -568,17 +578,18 @@ static UIImage *tabImage(NSString *title) {
     [self load:TLSuggest value:search.text];
 }
 
-- (void)searchBarSearchButtonClicked:(UISearchBar *)bar {
+- (BOOL)textFieldShouldReturn:(UITextField *)bar {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [bar resignFirstResponder];
     NSString *term = [bar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (![term length]) return;
+    if (![term length]) return YES;
     showingRecent = NO;
     [query release];
     query = [term copy];
     bar.text = query;
     [defaults() setObject:TLRecentSearches(library(RecentSearches), query) forKey:RecentSearches];
     [self load:TLSearch value:query];
+    return YES;
 }
 
 - (void)buildDetail {
@@ -611,6 +622,10 @@ static UIImage *tabImage(NSString *title) {
     titleLabel.numberOfLines = 0;
     titleLabel.font = [UIFont boldSystemFontOfSize:17];
     [header addSubview:titleLabel];
+    subtitleLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+    subtitleLabel.font = [UIFont systemFontOfSize:14];
+    subtitleLabel.textColor = [UIColor grayColor];
+    [header addSubview:subtitleLabel];
     descriptionLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
     descriptionLabel.font = [UIFont systemFontOfSize:14];
     descriptionLabel.numberOfLines = 0;
@@ -630,9 +645,14 @@ static UIImage *tabImage(NSString *title) {
     play.center = CGPointMake(width/2, height/2);
     playSpinner.center = play.center;
     titleLabel.text = [video objectForKey:@"title"] ?: input;
+    subtitleLabel.text = TLVideoSubtitle(video);
     descriptionLabel.text = [video objectForKey:@"description"];
-    for (UILabel *label in [NSArray arrayWithObjects:titleLabel, descriptionLabel, nil]) {
-        height += 10;
+    for (UILabel *label in [NSArray arrayWithObjects:titleLabel, subtitleLabel, descriptionLabel, nil]) {
+        if (![label.text length]) {
+            label.frame = CGRectZero;
+            continue;
+        }
+        height += label == subtitleLabel ? 4 : 10;
         CGSize size = [label.text sizeWithFont:label.font constrainedToSize:CGSizeMake(width-24, 10000) lineBreakMode:UILineBreakModeWordWrap];
         label.frame = CGRectMake(12, height, width-24, size.height);
         height += size.height;
@@ -718,7 +738,7 @@ static UIImage *tabImage(NSString *title) {
             play.hidden = poster.hidden = YES;
             [playSpinner stopAnimating];
             pendingNative = starting = YES;
-            if (![player start:nil video:input delegate:self]) [self playbackEnded:TLPlaybackError];
+            if (![player start:nil video:input shortVideo:[[video objectForKey:@"short"] boolValue] delegate:self]) [self playbackEnded:TLPlaybackError];
         }
     } else [self startPrepared];
 }
@@ -741,8 +761,12 @@ static UIImage *tabImage(NSString *title) {
     poster.hidden = YES;
     [playSpinner startAnimating];
     retry = prepared.variant != nil;
-    BOOL started = [player start:prepared video:input delegate:self];
+    BOOL started = [player start:prepared video:input shortVideo:[[video objectForKey:@"short"] boolValue] delegate:self];
     if (!started) [self playbackEnded:TLPlaybackError];
+}
+
+- (float)loadingProgress {
+    return playback ? [playback progress] : prepared ? 1.0f : -1.0f;
 }
 
 - (void)playbackReady {
@@ -819,7 +843,13 @@ static UIImage *tabImage(NSString *title) {
         [playback release];
         playback = nil;
         prepared = [result retain];
-        if (prepared) TLImportantLog(@"stream selected video=%@ client=%@ format=%@", input, prepared.client, prepared.format);
+        if (prepared) {
+            TLImportantLog(@"stream selected video=%@ client=%@ format=%@", input, prepared.client, prepared.format);
+            if ([prepared.duration length]) {
+                [video setObject:prepared.duration forKey:@"duration"];
+                [self layoutDetail];
+            }
+        }
         if (prepared && pendingNative) {
             playWhenReady = NO;
             if (![player publish:prepared]) {
@@ -1013,7 +1043,7 @@ static UIImage *tabImage(NSString *title) {
         BOOL channel = [input isEqualToString:Channels];
         cell.textLabel.text = [item objectForKey:channel ? @"author" : @"title"];
         if (!channel) {
-            cell.detailTextLabel.text = [item objectForKey:@"author"];
+            cell.detailTextLabel.text = TLVideoSubtitle(item);
             NSString *key = [item objectForKey:@"id"];
             id image = [images objectForKey:key];
             cell.imageView.image = image && image != [NSNull null] ? image : placeholder();
@@ -1026,6 +1056,7 @@ static UIImage *tabImage(NSString *title) {
 - (NSString *)settingKey:(NSString *)item {
     if ([item isEqualToString:@"Start Automatically"]) return @"Autoplay";
     if ([item isEqualToString:@"Start in Fullscreen"]) return @"StartFullscreen";
+    if ([item isEqualToString:@"Show Shorts in Search"]) return @"ShowShortsInSearch";
     return @"ForceHLS";
 }
 
@@ -1086,7 +1117,7 @@ static UIImage *tabImage(NSString *title) {
         [app() open:[[[TLPage alloc] initWithPage:kind title:item value:item] autorelease]];
     } else if (page == Search && [item isKindOfClass:[NSString class]]) {
         search.text = item;
-        [self searchBarSearchButtonClicked:search];
+        [self textFieldShouldReturn:search];
     } else if ([input isEqualToString:Channels]) {
         [app() open:[[[TLPage alloc] initWithPage:Browse title:[item objectForKey:@"author"] value:[item objectForKey:@"channel"]] autorelease]];
     } else if ([item isKindOfClass:[NSDictionary class]]) {
@@ -1135,6 +1166,13 @@ static UIImage *tabImage(NSString *title) {
     [stack pushViewController:page animated:![page opensFullscreen]];
 }
 
+- (BOOL)landscapePlayback {
+    if (pad()) return NO;
+    UINavigationController *stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
+    TLPage *top = (TLPage *)stack.topViewController;
+    return [top isKindOfClass:[TLPage class]] && [top landscapePlayback];
+}
+
 - (void)refreshLayout {
     if (pad()) return;
     UINavigationController *stack = (UINavigationController *)[(UITabBarController *)container selectedViewController];
@@ -1154,7 +1192,8 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
     [defaults() registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
-        [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval", nil]];
+        [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval",
+        [NSNumber numberWithBool:NO], @"ShowShortsInSearch", nil]];
     logDevice();
     window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     if (pad()) {
@@ -1199,7 +1238,8 @@ static UIImage *tabImage(NSString *title) {
     if (![value hasPrefix:@"tubie:watch/"] && ![value hasPrefix:@"tubie:short/"]) return NO;
     NSString *key = [value substringFromIndex:12];
     if (!TLVideoID(key)) return NO;
-    NSDictionary *item = [NSDictionary dictionaryWithObject:key forKey:@"id"];
+    NSDictionary *item = [NSDictionary dictionaryWithObjectsAndKeys:key, @"id",
+        [NSNumber numberWithBool:[value hasPrefix:@"tubie:short/"]], @"short", nil];
     [self open:[[[TLPage alloc] initVideo:item] autorelease]];
     return YES;
 }

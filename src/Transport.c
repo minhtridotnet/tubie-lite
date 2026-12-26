@@ -14,7 +14,8 @@ typedef struct {
     unsigned char clockPacket[Packet];
     int64_t time, decodeTime, lastClock;
     int hasDTS, generatedClock;
-    unsigned rate, remainder;
+    unsigned rate, remainder, frames;
+    TLContinuity *diagnostic;
 } Track;
 
 typedef struct {
@@ -82,8 +83,8 @@ static uint32_t crc(const unsigned char *bytes, int size) {
     return value;
 }
 
-static int table(Output *out, int pid, const unsigned char *section, int size) {
-    unsigned char packet[Packet] = {0x47, 0x40 | (pid >> 8), pid, 0x10, 0};
+static int table(Output *out, int pid, const unsigned char *section, int size, int counter) {
+    unsigned char packet[Packet] = {0x47, 0x40 | (pid >> 8), pid, 0x10 | (counter & 15), 0};
     memset(packet+5, 0xff, Packet-5);
     memcpy(packet+5, section, size);
     uint32_t check = crc(section, size);
@@ -91,12 +92,13 @@ static int table(Output *out, int pid, const unsigned char *section, int size) {
     return emit(out, packet);
 }
 
-static int headers(Output *out) {
+static int headers(Output *out, int counter, int continuous) {
     static const unsigned char pat[] = {0,0xb0,13,0,1,0xc1,0,0,0,1,0xf0,0};
     static const unsigned char pmt[] = {2,0xb0,23,0,1,0xc1,0,0,0xe1,0,0xf0,0,
                                         0x1b,0xe1,0,0xf0,0,0x0f,0xe1,1,0xf0,0};
-    if (!table(out, 0, pat, sizeof(pat)) || !table(out, MapPID, pmt, sizeof(pmt))) return 0;
-    // Segment requests may arrive in any order. Signal counter resets without changing PTS or PCR.
+    if (!table(out, 0, pat, sizeof(pat), counter) || !table(out, MapPID, pmt, sizeof(pmt), counter)) return 0;
+    if (continuous) return 1;
+    // Explicitly signal a reset on seeks and discontinuities.
     unsigned char packet[Packet] = {0x47, 1, 0, 0x2f, 183, 0x80};
     memset(packet+6, 0xff, Packet-6);
     if (!emit(out, packet)) return 0;
@@ -236,13 +238,47 @@ static void removePCR(unsigned char *p) {
     memset(p+p[4]-1, 0xff, 6);
 }
 
+static int packetError(Track *track, const char *reason, int offset) {
+    TLContinuity *state = track->diagnostic;
+    if (state) {
+        const unsigned char *p = track->packet;
+        state->packetError = reason;
+        state->pid = p[0] == 0x47 ? packetPID(p) : -1;
+        state->adaptation = (p[3] & 0x20) ? p[4] : -1;
+        state->payloadOffset = offset;
+    }
+    return TLBadPacket;
+}
+
+// Only uniform stuffing after a complete packet can be treated as a clean end.
+static int paddingTail(Track *track, int size) {
+    unsigned char *p = track->packet;
+    int value = p[0];
+    if (value != 0 && value != 0xff) return 0;
+    for (int i = 1; i < size; i++) if (p[i] != value) return 0;
+    int remaining = 4096;
+    while (remaining > 0) {
+        int n = track->read(track->input, p, Packet);
+        if (!n) return 1;
+        if (n < 0 || n > remaining) return 0;
+        for (int i = 0; i < n; i++) if (p[i] != value) return 0;
+        remaining -= n;
+    }
+    return 0;
+}
+
 static int nextPacket(Track *track) {
     unsigned char *p = track->packet;
     for (;;) {
         int status = readExact(track, p, Packet);
         if (status != 1) return status < 0 ? TLTruncated : 0;
         int pos = payload(p);
-        if (pos < 0) return TLBadPacket;
+        if (pos < 0) {
+            if (track->available && track->outputPID == VideoPID && paddingTail(track, Packet)) return 0;
+            const char *reason = p[0] != 0x47 ? "sync" : (p[1] & 0x80) ? "transport error" :
+                                 (p[3] & 0xc0) ? "scrambled" : "adaptation";
+            return packetError(track, reason, -1);
+        }
         int pid = packetPID(p);
         if (hasPCR(p) && track->outputPID == VideoPID && pid == track->clockPID && pid != 8191) {
             track->hasClock = 1;
@@ -265,7 +301,7 @@ static int nextPacket(Track *track) {
         }
         if (pos + 14 > Packet || p[pos] || p[pos+1] || p[pos+2] != 1 ||
             (track->outputPID == VideoPID ? (p[pos+3] & 0xf0) != 0xe0 : (p[pos+3] & 0xe0) != 0xc0))
-            return TLBadPacket;
+            return packetError(track, "PES header", pos);
         if (!(p[pos+7] & 0x80) || p[pos+8] < 5 || pos+9+p[pos+8] > Packet) return TLNoTimestamp;
         const unsigned char *pts = p+pos+9;
         track->hasDTS = (p[pos+7] & 0x40) != 0;
@@ -338,6 +374,9 @@ static int nextFrame(Track *audio) {
     unsigned char *p = audio->packet;
     int status = readExact(audio, p, 7);
     if (status != 1) return status;
+    if (audio->frames && (p[0] == 0 || (p[0] == 0xff && p[1] == 0xff))) {
+        return paddingTail(audio, 7) ? 0 : -1;
+    }
     int index = (p[2] >> 2) & 15;
     if (p[0] != 0xff || (p[1] & 0xf6) != 0xf0 || index >= 13 || (p[6] & 3)) return -1;
     if (audio->rate && audio->rate != rates[index]) return -1;
@@ -375,6 +414,7 @@ static int writeFrame(Track *audio, Output *out) {
         if (!emit(out, packet)) return TLWriteFailed;
         remaining -= count;
     }
+    audio->frames++;
     unsigned ticks = 1024*90000 + audio->remainder;
     audio->time = (audio->time + ticks/audio->rate) & ClockMask;
     audio->remainder = ticks % audio->rate;
@@ -475,27 +515,76 @@ int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime) {
     return prepareAudio(&track, videoTime);
 }
 
-int TLCombine(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes, void *destination) {
-    Track v = {.read=readBytes, .input=video, .outputPID=VideoPID};
-    Track a = {.read=readBytes, .input=audio, .outputPID=AudioPID};
+int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
+                     void *destination, TLContinuity *state, int64_t sequence, int discontinuity) {
+    Track v = {.read=readBytes, .input=video, .outputPID=VideoPID, .diagnostic=state};
+    Track a = {.read=readBytes, .input=audio, .outputPID=AudioPID, .diagnostic=state};
     Output out = {.write=writeBytes, .destination=destination};
+    int continuous = state && state->valid && !discontinuity && sequence > 0 && state->sequence == sequence-1;
+    if (state) {
+        state->valid = 0;
+        state->packetError = NULL;
+        state->frames = 0;
+        state->adjustment = 0;
+        state->firstAudio = 0;
+        if (!continuous) state->nextAudio = 0;
+    }
     int result = prepareVideo(&v, 0);
     if (result < 0) return result;
     result = prepareAudio(&a, v.time);
     if (result < 0 || !writeBytes) return result;
-    if (!headers(&out)) return TLWriteFailed;
+    if (state) state->firstAudio = a.time;
+    if (continuous && (state->rate != a.rate || state->videoPID != v.pid || state->audioPID != a.pid))
+        continuous = 0;
+    if (continuous) {
+        v.counter = state->videoCounter;
+        a.counter = state->audioCounter;
+        int64_t delta = difference(state->nextAudio, a.time);
+        // Align rounding jitter only. Preserve genuine gaps and overlaps.
+        if (a.packed && delta >= -90 && delta <= 90) {
+            state->adjustment = delta;
+            a.time = state->nextAudio;
+            a.remainder = state->remainder;
+        }
+    }
+    int tableCounter = continuous ? state->tableCounter : 0;
+    if (!headers(&out, tableCounter, continuous)) return TLWriteFailed;
     if (v.clockPacket[0]) {
         v.clockPacket[1] = 1;
         v.clockPacket[2] = 0;
-        v.clockPacket[3] = 0x2f;
+        v.clockPacket[3] = 0x20 | ((v.counter-1) & 15);
         if (!emit(&out, v.clockPacket)) return TLWriteFailed;
     }
     while (v.available || a.available) {
         Track *track = !a.available || (v.available && difference(v.time,a.time) <= 0) ? &v : &a;
         track->available = advance(track, &out);
-        if (track->available < 0) return track->available;
+        if (state) {
+            state->frames = a.frames;
+            state->nextAudio = a.time;
+        }
+        if (track->available < 0) {
+            // Keep complete packets already queued when a later packet fails validation.
+            if (track->available == TLBadPacket && !flush(&out)) return TLWriteFailed;
+            return track->available;
+        }
         int64_t skew = difference(v.time, a.time);
         if (skew < -90000 || skew > 90000) return TLBadTiming;
     }
-    return flush(&out) ? result : TLWriteFailed;
+    if (!flush(&out)) return TLWriteFailed;
+    if (state) {
+        state->valid = 1;
+        state->sequence = sequence;
+        state->videoCounter = v.counter & 15;
+        state->audioCounter = a.counter & 15;
+        state->tableCounter = (tableCounter+1) & 15;
+        state->rate = a.rate;
+        state->videoPID = v.pid;
+        state->audioPID = a.pid;
+        state->remainder = a.remainder;
+    }
+    return result;
+}
+
+int TLCombine(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes, void *destination) {
+    return TLCombineSegment(readBytes, video, audio, writeBytes, destination, NULL, 0, 1);
 }

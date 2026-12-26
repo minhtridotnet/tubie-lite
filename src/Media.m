@@ -4,7 +4,7 @@
 #include <string.h>
 
 @implementation TLStream
-@synthesize url, audio, client, agent, format, variant, expires;
+@synthesize url, audio, client, agent, format, variant, duration, expires;
 @synthesize legacy, needsTrackProbe;
 @synthesize alternatives, videoList, audioList;
 - (void)dealloc {
@@ -14,6 +14,7 @@
     [agent release];
     [format release];
     [variant release];
+    [duration release];
     [alternatives release];
     [videoList release];
     [audioList release];
@@ -53,10 +54,6 @@ static BOOL compatible(NSString *codecs, BOOL external) {
         else return NO;
     }
     return video && audio;
-}
-
-BOOL TLTVRejected(BOOL rejected, int status) {
-    return rejected || status == 403;
 }
 
 TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed) {

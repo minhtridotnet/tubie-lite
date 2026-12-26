@@ -256,7 +256,8 @@ static int sendPair(void *context, const void *data, int count) {
     }
 }
 
-- (void)servePair:(NSArray *)pair fd:(int)fd head:(BOOL)head range:(NSString *)range {
+- (void)servePair:(NSArray *)pair fd:(int)fd head:(BOOL)head range:(NSString *)range
+         sequence:(long long)sequence discontinuity:(BOOL)discontinuity {
     if (head && !range) {
         sendText(fd, @"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: video/MP2T\r\n\r\n");
         return;
@@ -271,7 +272,11 @@ static int sendPair(void *context, const void *data, int count) {
     PairOutput output = {self, fd, NO, NULL, 0};
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     if (range) output.temporary = rangeFile();
-    int result = range && !output.temporary ? TLWriteFailed : TLTransferPair(pair, stream.agent, connections, sendPair, &output);
+    TLContinuity local = {0};
+    if (range) continuity.valid = 0;
+    int result = range && !output.temporary ? TLWriteFailed :
+        TLTransferPair(pair, stream.agent, connections, sendPair, &output, range ? &local : &continuity, sequence, discontinuity);
+    if (result < 0) continuity.valid = 0;
     [pool drain];
     if (result > 0 && range) [self sendPairRange:&output range:range head:head];
     if (output.temporary) fclose(output.temporary);
@@ -371,6 +376,7 @@ static int sendPair(void *context, const void *data, int count) {
         [playlistLock lock];
         url = [(audio ? audioList : videoList) URLForSequence:sequence];
         NSArray *pair = nil;
+        BOOL discontinuity = [videoList discontinuityAt:sequence];
         if (pairLock && url) {
             long long sound = videoList.ended ? audioList.sequence + (sequence-videoList.sequence) : sequence;
             NSURL *track = [audioList URLForSequence:sound];
@@ -381,7 +387,7 @@ static int sendPair(void *context, const void *data, int count) {
         [playlistLock unlock];
         if (pairLock) {
             if (!pair) return [self fail:fd code:404];
-            return [self servePair:pair fd:fd head:head range:range];
+            return [self servePair:pair fd:fd head:head range:range sequence:sequence discontinuity:discontinuity];
         }
     }
     if (!url) return [self fail:fd code:404];

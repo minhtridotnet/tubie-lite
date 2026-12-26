@@ -6,8 +6,6 @@
 #include <string.h>
 
 static NSString *visitor;
-static BOOL tvRejected;
-static NSString * const EmbeddedTV = @"TVHTML5_SIMPLY_EMBEDDED_PLAYER";
 static NSString * const Web = @"WEB";
 static NSString * const Safari = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
@@ -36,11 +34,7 @@ static NSString *escape(NSString *value) {
 
 static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile, NSString **agentOut) {
     NSString *agent = Safari, *version = @"2.20250312.04.00", *number = @"1", *device = @"", *extra = @"";
-    if ([profile isEqualToString:EmbeddedTV]) {
-        version = @"2.0";
-        number = @"85";
-        extra = @",\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com\"}";
-    } else if ([profile isEqualToString:@"VISIONOS"]) {
+    if ([profile isEqualToString:@"VISIONOS"]) {
         version = @"1.02";
         number = @"101";
         device = @",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"";
@@ -84,7 +78,6 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
     int code = 0;
     NSData *data = [TLHTTP fetch:url headers:headers body:[body dataUsingEncoding:NSUTF8StringEncoding]
                            limit:3*1024*1024 status:&code];
-    if ([profile isEqualToString:EmbeddedTV]) tvRejected = TLTVRejected(tvRejected, code);
     if (!data) TLImportantLog(@"API %@ client=%@ HTTP=%d request failed", endpoint, profile, code);
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     TLJSON *json = [TLJSON parse:data];
@@ -155,6 +148,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     job->delegate = [target retain];
     job->queued = [NSDate timeIntervalSinceReferenceDate];
     job->forceHLS = kind == TLRetryHLS || [[NSUserDefaults standardUserDefaults] boolForKey:@"ForceHLS"];
+    job->showShorts = [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowShortsInSearch"];
     job->legacy = [[[UIDevice currentDevice] systemVersion] intValue] < 5;
     [NSThread detachNewThreadSelector:@selector(run) toTarget:job withObject:nil];
     return job;
@@ -176,6 +170,21 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 
 - (BOOL)cancelled {
     @synchronized(self) { return cancelled; }
+}
+
+- (void)updateDownload:(long long)bytes total:(long long)size audio:(BOOL)audio {
+    @synchronized(self) {
+        downloaded[audio] = bytes;
+        total[audio] = size;
+    }
+}
+
+- (float)progress {
+    @synchronized(self) {
+        if (total[0] <= 0 || total[1] < 0) return -1;
+        long long size = total[0]+total[1];
+        return MIN(1.0f, (float)(downloaded[0]+downloaded[1])/size);
+    }
 }
 
 - (void)finish:(id)unused {
@@ -218,10 +227,16 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     [pool drain];
 }
 
+- (TLVideoFilter)videoFilter {
+    if (action == TLShorts) return TLShortsOnly;
+    if ((action == TLSearch && !showShorts) || (action == TLFeed && [input isEqualToString:@"FEwhat_to_watch"]))
+        return TLHomeVideos;
+    return TLAllVideos;
+}
+
 - (TLVideoPage *)loadContinuation {
     NSString *endpoint = action == TLFeed ? @"browse" : action == TLRelated ? @"next" : @"search";
-    TLVideoFilter filter = action == TLShorts ? TLShortsOnly :
-        action == TLFeed && [input isEqualToString:@"FEwhat_to_watch"] ? TLHomeVideos : TLAllVideos;
+    TLVideoFilter filter = [self videoFilter];
     NSString *token = continuation;
     NSMutableSet *visited = [NSMutableSet set];
     // Skip empty filtered batches without following a repeated token indefinitely.
@@ -275,7 +290,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         TLJSON *j = call(@"search", [@"\"query\":" stringByAppendingString:quote(input)], Web, NULL);
         if (!j) return nil;
         NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
-        TLVideoPage *batch = TLReadVideoPage(j, [j field:@"contents" in:1], action == TLShorts ? TLShortsOnly : TLAllVideos, nil);
+        TLVideoPage *batch = TLReadVideoPage(j, [j field:@"contents" in:1], [self videoFilter], nil);
         TLLog(@"search shorts=%d results=%lu extract=%ldms", action == TLShorts, (unsigned long)[[batch items] count], TLMillisSince(start));
         return batch;
     }
@@ -358,17 +373,25 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     if (candidates) return [self selectVariant:candidates];
     TLImportantLog(@"resolve video=%@ forceHLS=%d legacy=%d", input, forceHLS, legacy);
     NSMutableArray *fallbacks = [NSMutableArray array];
+    NSString *duration = nil;
     NSString *params = [NSString stringWithFormat:@"\"videoId\":%@,\"contentCheckOk\":true,\"racyCheckOk\":true", quote(input)];
     NSArray *clients = [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", nil];
-    if (!forceHLS && !tvRejected) clients = [[NSArray arrayWithObject:EmbeddedTV] arrayByAddingObjectsFromArray:clients];
-    if (!forceHLS && tvRejected) TLLog(@"embedded TV skipped after HTTP 403");
     if (legacy) clients = [clients arrayByAddingObjectsFromArray:[NSArray arrayWithObjects:@"IOS", @"ANDROID", nil]];
     for (NSString *client in clients) {
-        if ([self cancelled]) return nil;
+        if ([self cancelled]) {
+            [duration release];
+            return nil;
+        }
         NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
         NSString *agent = nil;
         TLJSON *json = call(@"player", params, client, &agent);
         int streaming = [json field:@"streamingData" in:1];
+        int details = [json field:@"videoDetails" in:1];
+        if (!duration) {
+            NSString *value = [field(json, details, @"isLive") boolValue] ? @"Live" :
+                               TLDuration(field(json, details, @"lengthSeconds"));
+            if (value) duration = [value copy];
+        }
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
         NSString *diagnostic = json ? @"skipped" : @"unavailable";
@@ -400,21 +423,24 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         TLStream *stream = [[TLStream alloc] init];
         stream.agent = agent;
         stream.client = client;
+        stream.duration = duration;
         double ttl = [field(json, streaming, @"expiresInSeconds") doubleValue];
         stream.expires = [NSDate timeIntervalSinceReferenceDate] + (ttl > 0 ? ttl : 300);
         if (mp4) {
             stream.url = mp4;
             stream.format = @"MP4 360p (itag 18)";
             [page drain];
+            [duration release];
             return [stream autorelease];
         }
-        if ([hls hasPrefix:@"https://"] && ![client isEqualToString:@"TVHTML5_SIMPLY_EMBEDDED_PLAYER"]) {
+        if ([hls hasPrefix:@"https://"]) {
             stream.url = [NSURL URLWithString:hls];
             if (stream.url) [fallbacks addObject:stream];
         }
         [stream release];
         [page drain];
     }
+    [duration release];
     NSMutableArray *combined = [NSMutableArray array], *paired = [NSMutableArray array];
     for (TLStream *source in fallbacks) {
         if ([self cancelled]) return nil;
@@ -433,6 +459,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         for (TLStream *variant in variants) {
             variant.agent = source.agent;
             variant.client = source.client;
+            variant.duration = source.duration;
             variant.expires = source.expires;
             [(legacy && variant.audio ? paired : combined) addObject:variant];
         }

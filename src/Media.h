@@ -4,21 +4,20 @@
 
 @interface TLStream : NSObject {
     NSURL *url, *audio;
-    NSString *client, *agent, *format, *variant;
+    NSString *client, *agent, *format, *variant, *duration;
     NSTimeInterval expires;
     BOOL legacy, needsTrackProbe;
     NSArray *alternatives;
     TLPlaylist *videoList, *audioList;
 }
 @property(nonatomic,retain) NSURL *url, *audio;
-@property(nonatomic,copy) NSString *client, *agent, *format, *variant;
+@property(nonatomic,copy) NSString *client, *agent, *format, *variant, *duration;
 @property(nonatomic,assign) NSTimeInterval expires;
 @property(nonatomic,assign) BOOL legacy, needsTrackProbe;
 @property(nonatomic,retain) NSArray *alternatives;
 @property(nonatomic,retain) TLPlaylist *videoList, *audioList;
 @end
 
-BOOL TLTVRejected(BOOL rejected, int status);
 NSURL *TLProgressive(TLJSON *json);
 NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic);
 NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix);

@@ -21,6 +21,7 @@
 - (BOOL)storeIndex;
 - (BOOL)renderWithAudio:(TLPlaylist *)audio prefix:(NSString *)prefix legacy:(BOOL)legacy;
 - (NSURL *)URLForSequence:(long long)number;
+- (BOOL)discontinuityAt:(long long)number;
 @end
 
 int TLPlaylistFailure(NSString *text);

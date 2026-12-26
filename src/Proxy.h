@@ -14,6 +14,7 @@
     NSString *mediaRoute;
     TLPlaylist *videoList, *audioList;
     NSLock *pairLock;
+    TLContinuity continuity;
     TLConnectionPool *connections;
     NSUInteger requests;
     unsigned long long bytes;

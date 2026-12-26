@@ -20,6 +20,17 @@ int TLProbeVideoClock(TLReadBytes readBytes, void *video, int64_t *time, int req
                       int *clockPID, const char **clockSource);
 int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime);
 int TLInspectTracks(const unsigned char *bytes, size_t length);
+typedef struct {
+    int valid, videoCounter, audioCounter, tableCounter;
+    int64_t sequence, nextAudio, firstAudio, adjustment;
+    unsigned rate, remainder, frames;
+    const char *packetError;
+    int pid, adaptation, payloadOffset;
+    int videoPID, audioPID;
+} TLContinuity;
+
+int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
+                     void *destination, TLContinuity *state, int64_t sequence, int discontinuity);
 // A null writer probes the first PES on each input. All timestamps use the 90 kHz clock.
 int TLCombine(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes, void *destination);
 const char *TLPairResult(int result);

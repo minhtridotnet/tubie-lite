@@ -39,6 +39,40 @@ BOOL TLVideoID(NSString *value) {
             [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"] invertedSet]].location == NSNotFound;
 }
 
+NSString *TLDuration(NSString *seconds) {
+    if (![seconds length] || [seconds length] > 9 ||
+        [seconds rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location != NSNotFound)
+        return nil;
+    int value = [seconds intValue];
+    if (value <= 0) return nil;
+    if (value >= 3600) return [NSString stringWithFormat:@"%d:%02d:%02d", value/3600, value/60%60, value%60];
+    return [NSString stringWithFormat:@"%d:%02d", value/60, value%60];
+}
+
+NSString *TLVideoSubtitle(NSDictionary *video) {
+    NSString *duration = [video objectForKey:@"duration"], *author = [video objectForKey:@"author"];
+    if (![duration length]) return author;
+    if (![author length]) return duration;
+    return [NSString stringWithFormat:@"%@ \u00b7 %@", duration, author];
+}
+
+static NSString *videoDuration(TLJSON *json, int node) {
+    int overlay = [json find:@"thumbnailOverlayTimeStatusRenderer" in:[json field:@"thumbnailOverlays" in:node]];
+    int badge = [json find:@"thumbnailBadgeViewModel" in:[json field:@"contentImage" in:node]];
+    if (!badge) badge = [json find:@"thumbnailBadgeViewModel" in:[json field:@"thumbnail" in:node]];
+    NSString *style = [json string:[json field:@"badgeStyle" in:badge]];
+    if ([[json string:[json field:@"style" in:overlay]] isEqualToString:@"LIVE"] ||
+        (style && [style rangeOfString:@"LIVE"].location != NSNotFound))
+        return @"Live";
+    NSString *text = [json text:[json field:@"lengthText" in:node]];
+    if (![text length]) text = [json text:[json field:@"durationText" in:node]];
+    if (![text length]) text = [json text:[json field:@"text" in:overlay]];
+    if (![text length]) text = [json text:[json field:@"text" in:badge]];
+    if ([text length] && [text caseInsensitiveCompare:@"LIVE"] == NSOrderedSame) return @"Live";
+    if ([text rangeOfString:@":"].location != NSNotFound) return text;
+    return TLDuration([json string:[json field:@"lengthSeconds" in:node]]);
+}
+
 static BOOL shortDuration(TLJSON *json, int node) {
     int overlay = [json find:@"thumbnailOverlayTimeStatusRenderer" in:[json field:@"thumbnailOverlays" in:node]];
     NSString *seconds = [json string:[json field:@"lengthSeconds" in:node]];
@@ -67,7 +101,7 @@ static BOOL shortMarker(TLJSON *j, int node) {
 }
 
 static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *seen,
-                   TLVideoFilter filter, NSString **continuation) {
+                   TLVideoFilter filter, NSString **continuation, BOOL insideShorts) {
     if (!node) return;
     int renderer = [j field:@"continuationItemRenderer" in:node];
     if (renderer) {
@@ -83,11 +117,10 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
         if ([value length]) *continuation = value;
         return;
     }
-    if (filter == TLHomeVideos) {
-        int shelf = [j field:@"richShelfRenderer" in:node];
-        if ([j field:@"reelShelfRenderer" in:node] || [j field:@"shortsShelfRenderer" in:node] ||
-            [[j string:[j field:@"isShorts" in:shelf]] boolValue]) return;
-    }
+    int shelf = [j field:@"richShelfRenderer" in:node];
+    BOOL shortShelf = [j field:@"reelShelfRenderer" in:node] || [j field:@"shortsShelfRenderer" in:node] ||
+                      [[j string:[j field:@"isShorts" in:shelf]] boolValue];
+    if (shortShelf && filter == TLHomeVideos) return;
     int shortNode = [j field:@"shortsLockupViewModel" in:node];
     if (!shortNode) shortNode = [j field:@"reelItemRenderer" in:node];
     if (shortNode && filter == TLHomeVideos) return;
@@ -109,7 +142,7 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
         if (!videoID) videoID = [j string:[j find:@"videoId" in:[j field:@"onTap" in:node]]];
         if (TLVideoID(videoID)) {
             if ([seen containsObject:videoID]) return;
-            BOOL marked = shortNode || shortMarker(j, node);
+            BOOL marked = insideShorts || shortNode || shortMarker(j, node);
             if (filter == TLHomeVideos && marked) return;
             if (filter == TLShortsOnly && !marked && !shortDuration(j, node)) return;
             NSString *name = [j text:title];
@@ -117,15 +150,20 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
             int byline = [j field:@"shortBylineText" in:node];
             if (!byline) byline = [j field:@"ownerText" in:node];
             if (!byline) byline = [j field:@"longBylineText" in:node];
+            if (!byline && lockup) {
+                int rows = [j find:@"metadataRows" in:[j field:@"metadata" in:node]];
+                byline = [j first:[j field:@"metadataParts" in:[j first:rows]]];
+            }
             NSString *channel = [j string:[j find:@"browseId" in:byline]] ?: @"";
             [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:videoID, @"id", name, @"title",
-                [j text:byline], @"author", channel, @"channel", nil]];
+                [j text:byline], @"author", channel, @"channel", videoDuration(j, node) ?: @"", @"duration",
+                [NSNumber numberWithBool:marked || filter == TLShortsOnly], @"short", nil]];
             [seen addObject:videoID];
             return;
         }
     }
     for (int child = [j first:node]; child; child = [j next:child])
-        videos(j, child, items, seen, filter, continuation);
+        videos(j, child, items, seen, filter, continuation, insideShorts || shortShelf);
 }
 
 enum { PageSize = 40 };
@@ -172,7 +210,7 @@ TLVideoPage *TLReadVideoPage(TLJSON *json, int root, TLVideoFilter filter, NSSet
     NSMutableSet *seen = [NSMutableSet set];
     if (excluded) [seen unionSet:excluded];
     NSString *token = nil;
-    videos(json, root, items, seen, filter, &token);
+    videos(json, root, items, seen, filter, &token, NO);
     return [[[TLVideoPage alloc] initWithVideos:items offset:0 continuation:token] autorelease];
 }
 

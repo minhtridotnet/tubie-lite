@@ -152,7 +152,11 @@ static void checkSearch(void) {
     recent = TLRecentSearches(recent, @" term 6 ");
     assert([recent count] == 15 && [[recent objectAtIndex:0] isEqualToString:@"term 6"]);
     assert(![recent containsObject:@"Term 6"] && TLRecentSearches(recent, @" \n") == recent);
-    assert(!TLTVRejected(NO, 500) && TLTVRejected(NO, 403) && TLTVRejected(YES, 200));
+    assert([TLDuration(@"222") isEqualToString:@"3:42"]);
+    assert([TLDuration(@"36005") isEqualToString:@"10:00:05"]);
+    assert(!TLDuration(@"0") && !TLDuration(@"bad"));
+    NSDictionary *video = [NSDictionary dictionaryWithObjectsAndKeys:@"3:42", @"duration", @"Channel", @"author", nil];
+    assert([TLVideoSubtitle(video) isEqualToString:@"3:42 \u00b7 Channel"]);
 }
 
 static void checkLog(void) {
@@ -289,9 +293,14 @@ int main(void) {
         "\"overlayMetadata\":{\"primaryText\":{\"content\":\"Short\"}}}}]}");
     int contents = [json field:@"contents" in:1];
     assert([TLVideos(json, contents, TLAllVideos) count] == 5);
-    assert([TLVideos(json, contents, TLHomeVideos) count] == 3);
+    NSArray *normal = TLVideos(json, contents, TLHomeVideos);
+    assert([normal count] == 3);
+    assert([[[normal objectAtIndex:0] objectForKey:@"duration"] isEqualToString:@"1:00"]);
+    assert([[[normal objectAtIndex:1] objectForKey:@"duration"] isEqualToString:@"1:01"]);
+    assert(![[[normal objectAtIndex:0] objectForKey:@"short"] boolValue]);
     NSArray *shorts = TLVideos(json, contents, TLShortsOnly);
     assert([shorts count] == 3);
+    assert([[[shorts objectAtIndex:2] objectForKey:@"short"] boolValue]);
     assert([[[shorts objectAtIndex:0] objectForKey:@"title"] isEqualToString:@"One minute"]);
     assert([[[shorts objectAtIndex:1] objectForKey:@"title"] isEqualToString:@"Reel"]);
     assert([[[shorts objectAtIndex:2] objectForKey:@"title"] isEqualToString:@"Short"]);
@@ -301,6 +310,20 @@ int main(void) {
         "{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"contentId\":\"abcdefghij3\",\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Normal\"}}}}}]}");
     NSArray *home = TLVideos(json, [json field:@"contents" in:1], TLHomeVideos);
     assert([home count] == 1 && [[[home objectAtIndex:0] objectForKey:@"title"] isEqualToString:@"Normal"]);
+    json = parse(@"{\"onResponseReceivedCommands\":[{\"appendContinuationItemsAction\":{\"continuationItems\":["
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij1\",\"title\":\"Clip\",\"lengthSeconds\":15}},"
+        "{\"reelItemRenderer\":{\"videoId\":\"abcdefghij2\",\"title\":\"Short\"}},"
+        "{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"contentId\":\"abcdefghij3\","
+        "\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Long\"}}},"
+        "\"contentImage\":{\"thumbnailBadgeViewModel\":{\"text\":\"3:42\"}}}},"
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij4\",\"title\":\"Stream\",\"thumbnailOverlays\":["
+        "{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"LIVE\"}}]}}]}}]}");
+    int continuation = TLContinuationRoot(json);
+    NSArray *filtered = TLVideos(json, continuation, TLHomeVideos);
+    assert([filtered count] == 3 && [TLVideos(json, continuation, TLAllVideos) count] == 4);
+    assert([[[filtered objectAtIndex:0] objectForKey:@"duration"] isEqualToString:@"0:15"]);
+    assert([[[filtered objectAtIndex:1] objectForKey:@"duration"] isEqualToString:@"3:42"]);
+    assert([[[filtered objectAtIndex:2] objectForKey:@"duration"] isEqualToString:@"Live"]);
     json = parse(@" { \"a\": [1, {\"x\":\"\\uD83D\\uDE00\"}, 3], \"b\":false }");
     int first = [json first:[json field:@"a" in:1]];
     int second = [json next:first];
@@ -369,6 +392,8 @@ int main(void) {
     assert(parsePlaylist(live, base).count == 12);
     assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base));
     assert(!parsePlaylist(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base));
+    assert(!parsePlaylist(@"#EXTM3U\n#EXTINF:4,\nhttps://cdn.example.org/mime/video%2Fmp4/1.ts", base));
+    assert(!parsePlaylist(@"#EXTM3U\n#EXTINF:4,\nhttp://cdn.example.org/1.ts", base));
     assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:4,\nx.ts\n", base));
     TLPlaylist *v = parsePlaylist(@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nv0.ts\n#EXTINF:4,\nv1.ts\n", base);
     TLPlaylist *a = parsePlaylist(@"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4.02,\na0.aac\n#EXTINF:4,\na1.aac\n", base);

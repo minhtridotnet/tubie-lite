@@ -33,11 +33,12 @@ static int readBytes(void *input, void *bytes, int length) {
     return count;
 }
 
-static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined) {
+static int probeOnce(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined) {
     if ([job cancelled]) return TLTruncated;
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent",
                             @"bytes=0-32767", @"Range", nil];
+    if (!url) return TLBadPlaylist;
     TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
     SegmentReader reader = {http, job, 0, "unknown", NULL, 0};
     int clockPID = -1;
@@ -57,16 +58,33 @@ static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL au
     return result;
 }
 
-int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWriteBytes writeBytes, void *destination) {
+static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined) {
+    int result = probeOnce(url, agent, job, time, audio, combined);
+    if (![job cancelled] && (result == TLVideoHTTP || result == TLAudioHTTP || result == TLTruncated)) {
+        TLImportantLog(@"HLS retrying first %@ segment with existing playlist", audio ? @"audio" : @"video");
+        result = probeOnce(url, agent, job, time, audio, combined);
+    }
+    return result;
+}
+
+int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWriteBytes writeBytes, void *destination,
+                   TLContinuity *state, int64_t sequence, BOOL discontinuity) {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *fields = [NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"];
+    state->packetError = NULL;
     TLHTTP *video = [TLHTTP segment:[pair objectAtIndex:0] headers:fields pool:pool];
     if (video.status != 200) return TLVideoHTTP;
     TLHTTP *audio = [TLHTTP segment:[pair objectAtIndex:1] headers:fields pool:pool];
     if (audio.status != 200) return TLAudioHTTP;
     int last = 0;
     SegmentReader v = {video, nil, 0, "unknown", &last, 0}, a = {audio, nil, 0, "unknown", &last, 1};
-    int result = TLCombine(readBytes, &v, &a, writeBytes, destination);
+    int result = TLCombineSegment(readBytes, &v, &a, writeBytes, destination, state, sequence, discontinuity);
+    TLLog(@"HLS boundary sequence=%lld audioPTS=%lld nextPTS=%lld frames=%u adjustedTicks=%lld",
+          (long long)sequence, (long long)state->firstAudio, (long long)state->nextAudio,
+          state->frames, (long long)state->adjustment);
+    if (state->packetError)
+        TLImportantLog(@"HLS packet error=%s pid=%d adaptation=%d payloadOffset=%d frames=%u",
+                       state->packetError, state->pid, state->adaptation, state->payloadOffset, state->frames);
     // A bad packet can arrive after the other track has been consumed in full.
     // The pool independently checks each response's framing and unread TLS bytes.
     [video recycle:pool];
@@ -84,6 +102,8 @@ typedef struct {
     TLJob *job;
     int bytes;
     long readTime;
+    BOOL audio;
+    long long size;
 } PlaylistReader;
 
 static int readPlaylist(void *input, void *bytes, int length) {
@@ -92,7 +112,10 @@ static int readPlaylist(void *input, void *bytes, int length) {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     int n = [reader->http read:bytes length:length];
     reader->readTime += TLMillisSince(start);
-    if (n > 0) reader->bytes += n;
+    if (n > 0) {
+        reader->bytes += n;
+        if (reader->size > 0) [reader->job updateDownload:reader->bytes total:reader->size audio:reader->audio];
+    }
     return n;
 }
 
@@ -105,7 +128,8 @@ static TLPlaylist *loadPlaylist(NSURL *url, NSString *agent, TLJob *job, BOOL au
         TLImportantLog(@"HLS %@ playlist HTTP=%d", audio ? @"audio" : @"video", http.status);
         return nil;
     }
-    PlaylistReader reader = {http, job, 0, 0};
+    long long size = [[http.headers objectForKey:@"content-length"] longLongValue];
+    PlaylistReader reader = {http, job, 0, 0, audio, size};
     long headers = TLMillisSince(start);
     TLPlaylist *list = [TLPlaylist read:readPlaylist input:&reader base:http.url failure:failure];
     TLImportantLog(@"HLS %@ playlist bytes=%d segments=%lu download=%ldms parse=%ldms result=%s",
@@ -158,6 +182,8 @@ static TLPlaylist *loadPlaylist(NSURL *url, NSString *agent, TLJob *job, BOOL au
 int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     int status = 0, audioStatus = 0;
     BOOL paired = stream.legacy && stream.audio;
+    [job updateDownload:0 total:0 audio:NO];
+    [job updateDownload:0 total:stream.audio ? -1 : 0 audio:YES];
     TLAudioPlaylist *worker = nil;
     if (stream.audio) {
         worker = [[[TLAudioPlaylist alloc] init] autorelease];

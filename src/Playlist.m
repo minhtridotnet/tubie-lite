@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 enum { MaxBytes = 16*1024*1024, MaxLine = 8192, LiveWindow = 8 };
@@ -35,14 +36,39 @@ static int nextLine(Lines *lines, char *line) {
             lines->total += lines->length;
             if (lines->total > MaxBytes) return -1;
         }
-        unsigned char c = lines->buffer[lines->cursor++];
-        if (c == '\n') break;
-        if (!c || size >= MaxLine) return -1;
-        line[size++] = c;
+        const unsigned char *src = lines->buffer + lines->cursor;
+        int available = lines->length - lines->cursor;
+        const unsigned char *end = memchr(src, '\n', available);
+        int count = end ? (int)(end-src) : available;
+        if (count > MaxLine-size || memchr(src, 0, count)) return -1;
+        memcpy(line+size, src, count);
+        size += count;
+        lines->cursor += count;
+        if (end) {
+            lines->cursor++;
+            break;
+        }
     }
     if (size && line[size-1] == '\r') size--;
     line[size] = 0;
     return 1;
+}
+
+static int segmentFormat(char *line) {
+    // Check the path without creating thousands of NSURL objects or copying signed queries.
+    char *end = strpbrk(line, "?#");
+    char saved = end ? *end : 0;
+    if (end) *end = 0;
+    const char *scheme = strstr(line, "://");
+    int result = 1;
+    if ((scheme && strncasecmp(line, "https://", 8)) || !line[0] ||
+        (!strncasecmp(line, "https://", 8) && (!line[8] || line[8] == '/')) ||
+        strpbrk(line, " \t\r\\") || (!scheme && strchr(line, ':'))) result = TLBadPlaylist;
+    if (strcasestr(line, ".m4s") || strcasestr(line, ".mp4") || strcasestr(line, ".m4a") ||
+        strcasestr(line, "/mime/video%2fmp4") || strcasestr(line, "/mime/audio%2fmp4") ||
+        strcasestr(line, "/mime/video/mp4") || strcasestr(line, "/mime/audio/mp4")) result = TLMP4;
+    if (end) *end = saved;
+    return result;
 }
 
 int TLPlaylistFailure(NSString *text) {
@@ -95,6 +121,8 @@ int TLPlaylistFailure(NSString *text) {
     if (status < 0) return TLTruncated;
     if (!status || strcmp(line, "#EXTM3U")) return TLBadPlaylist;
     Segment item = {0};
+    char batch[16384];
+    int used = 0;
     while ((status = nextLine(lines, line)) > 0) {
         if (!line[0]) continue;
         if (!strncmp(line, "#EXT-X-KEY", 10)) return TLEncrypted;
@@ -111,16 +139,15 @@ int TLPlaylistFailure(NSString *text) {
             if (!isfinite(item.seconds) || item.seconds <= 0 || item.seconds > 86400) return TLBadPlaylist;
         } else if (line[0] != '#') {
             if (!item.seconds || ended) return TLBadPlaylist;
-            NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-            NSString *uri = [NSString stringWithUTF8String:line];
-            NSURL *url = uri ? [[NSURL URLWithString:uri relativeToURL:base] absoluteURL] : nil;
-            int error = TLPlaylistFailure([url path]);
-            BOOL valid = [[url scheme] isEqualToString:@"https"] && [url host] && ![url user];
-            [pool drain];
-            if (error == TLMP4) return error;
-            if (!valid) return TLBadPlaylist;
+            int format = segmentFormat(line);
+            if (format < 0) return format;
             item.length = (unsigned short)strlen(line);
-            if (write(file, line, item.length) != item.length) return TLBadPlaylist;
+            if (used + item.length > (int)sizeof(batch)) {
+                if (write(file, batch, used) != used) return TLBadPlaylist;
+                used = 0;
+            }
+            memcpy(batch+used, line, item.length);
+            used += item.length;
             [indexData appendBytes:&item length:sizeof(item)];
             item.offset += item.length;
             item.seconds = 0;
@@ -129,6 +156,7 @@ int TLPlaylistFailure(NSString *text) {
         }
     }
     if (status < 0 || item.seconds) return TLTruncated;
+    if (used && write(file, batch, used) != used) return TLBadPlaylist;
     if (!count || sequence < 0 || discontinuity < 0 || target < 0 || target > 86400 ||
         sequence > 0x7fffffffffffffffLL - (long long)count ||
         discontinuity > 0x7fffffffffffffffLL - (long long)count) return TLBadPlaylist;
@@ -154,16 +182,30 @@ int TLPlaylistFailure(NSString *text) {
     return [list autorelease];
 }
 
-- (NSURL *)URLForSequence:(long long)number {
-    if (number < sequence || number-sequence >= (long long)count) return nil;
+- (BOOL)segment:(Segment *)item at:(long long)number {
+    if (number < sequence || number-sequence >= (long long)count) return NO;
     NSUInteger i = start + (NSUInteger)(number-sequence);
+    if (indexData) *item = ((const Segment *)[indexData bytes])[i];
+    else if (pread(file, item, sizeof(*item), indexOffset + (off_t)(i*sizeof(*item))) != sizeof(*item)) return NO;
+    return YES;
+}
+
+- (BOOL)discontinuityAt:(long long)number {
     Segment item;
-    if (indexData) item = ((const Segment *)[indexData bytes])[i];
-    else if (pread(file, &item, sizeof(item), indexOffset + (off_t)(i*sizeof(item))) != sizeof(item)) return nil;
+    return ![self segment:&item at:number] || item.discontinuity;
+}
+
+- (NSURL *)URLForSequence:(long long)number {
+    Segment item;
+    if (![self segment:&item at:number]) return nil;
     char line[MaxLine+1];
     if (pread(file, line, item.length, item.offset) != item.length) return nil;
     line[item.length] = 0;
-    return [[NSURL URLWithString:[NSString stringWithUTF8String:line] relativeToURL:base] absoluteURL];
+    NSString *uri = [NSString stringWithUTF8String:line];
+    NSURL *url = uri ? [[NSURL URLWithString:uri relativeToURL:base] absoluteURL] : nil;
+    if (![[url scheme] isEqualToString:@"https"] || ![url host] || [url user] || TLPlaylistFailure([url path]) == TLMP4)
+        return nil;
+    return url;
 }
 
 - (BOOL)storeIndex {
