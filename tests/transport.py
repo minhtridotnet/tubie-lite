@@ -101,9 +101,47 @@ def adaptation_before_video(data):
     return data[:pos] + packet + data[pos:]
 
 
-def clocks(data):
+def clocks(data, pid=256):
     return [data[i+6:i+12] for i in range(0, len(data), 188)
-            if data[i+3] & 32 and data[i+4] >= 7 and data[i+5] & 16]
+            if int.from_bytes(data[i+1:i+3], "big") & 8191 == pid
+            and data[i+3] & 32 and data[i+4] >= 7 and data[i+5] & 16]
+
+
+def clock_base(raw):
+    return int.from_bytes(raw[:5], "big") >> 7
+
+
+def stamp(ticks, prefix):
+    return bytes([prefix << 4 | ((ticks >> 29) & 14) | 1, (ticks >> 22) & 255,
+                  ((ticks >> 14) & 254) | 1, (ticks >> 7) & 255, ((ticks << 1) & 255) | 1])
+
+
+def video_without_clock(video, first, use_dts=False, delay=0):
+    """Keep the original access units and rewrite only TS timing metadata."""
+    result = bytearray(video)
+    frames = 0
+    for i in range(0, len(result), 188):
+        if result[i+1:i+3] != b"\x41\x00":
+            continue
+        pos = i+4
+        if result[i+3] & 32:
+            pos += 1 + result[i+4]
+            if result[i+4] and (frames < delay or not delay):
+                result[i+5] &= ~16
+        assert result[pos:pos+4] == b"\x00\x00\x01\xe0"
+        pts = first + frames*3600
+        add_dts = use_dts and frames == 0
+        result[pos+9:pos+14] = stamp(pts, 3 if add_dts else 2)
+        if add_dts:
+            # Borrow five bytes of removed PCR space for the DTS field.
+            assert result[i+4] >= 7 and not result[i+5] & 16
+            result[i+4] -= 5
+            result[pos-5:pos+9] = result[pos:pos+14]
+            result[pos+2:pos+4] = b"\xc0\x0a"
+            result[pos+9:pos+14] = stamp(pts-1800, 1)
+        frames += 1
+    assert frames == 50
+    return bytes(result)
 
 
 def run(library, directory):
@@ -134,7 +172,9 @@ def run(library, directory):
         result = combine(read, 1, 2, callback() if probe else write, None)
         assert result == expected, (result, expected)
         if probe:
-            assert not output.tell() and inputs[0].tell() < len(left)
+            assert not output.tell()
+            if expected > 0:
+                assert inputs[0].tell() < len(left)
             inputs[0].seek(0)
             inputs[1].seek(0)
             time = c.c_int64()
@@ -152,7 +192,8 @@ def run(library, directory):
         mux(picture, sound, kind, True)
         data = mux(picture, sound, kind)
         check_packets(data)
-        assert clocks(data) == clocks(picture)
+        assert not clocks(data, 257)
+        assert clocks(data) == (clocks(picture, 258) or clocks(picture))
         assert mux(picture, sound, kind) == data
         path = directory / "paired.ts"
         path.write_bytes(data)
@@ -171,7 +212,24 @@ def run(library, directory):
     clocked = split_tables(video, True)
     missing_clock = b"".join(clocked[i:i+188] for i in range(0, len(clocked), 188)
                              if clocked[i+1:i+3] != b"\x01\x02")
-    mux(missing_clock, audio, -14, True)
+    assert clocks(audio), "The source audio must contain PCRs to test their removal"
+    for picture in (missing_clock, video_without_clock(video, 126000)):
+        mux(picture, audio, 1, True)
+        data = mux(picture, audio, 1)
+        check_packets(data)
+        assert [clock_base(p) for p in clocks(data)] == [126000 + n*3600 for n in range(50)]
+        assert not clocks(data, 257)
+        path.write_bytes(data)
+        inspect(path)
+    delayed = video_without_clock(video, 126000, delay=1)
+    assert clocks(mux(delayed, audio, 1))[1:] == clocks(delayed)
+    dts = video_without_clock(video, 126000, use_dts=True)
+    assert [clock_base(p) for p in clocks(mux(dts, audio, 1))] == [124200] + [126000 + n*3600 for n in range(1, 50)]
+    wrap = (1 << 33) - 3600
+    wrapped = mux(video_without_clock(video, wrap), packed_audio(frames, wrap), 2)
+    assert [clock_base(p) for p in clocks(wrapped)][:3] == [wrap, 0, 3600]
+    dts_pos = dts.index(b"\x00\x00\x01\xe0") + 14
+    mux(dts[:dts_pos] + b"\x00" + dts[dts_pos+1:], audio, -13, True)
     mux(audio, video, -10, True)
     mux(video, video, -11, True)
     sps = video.index(b"\x00\x00\x01\x67") + 4

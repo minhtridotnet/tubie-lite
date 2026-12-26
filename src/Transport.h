@@ -16,6 +16,8 @@ enum {
 };
 
 int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio);
+int TLProbeVideoClock(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
+                      int *clockPID, const char **clockSource);
 int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime);
 int TLInspectTracks(const unsigned char *bytes, size_t length);
 // A null writer probes the first PES on each input. All timestamps use the 90 kHz clock.

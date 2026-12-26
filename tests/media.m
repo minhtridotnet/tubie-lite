@@ -58,9 +58,53 @@ static void checkLog(void) {
     [defaults removeObjectForKey:@"LogLevel"];
 }
 
+static void checkPages(void) {
+    for (int total = 39; total <= 41; total++) {
+        NSMutableString *feed = [NSMutableString stringWithString:@"{\"contents\":["];
+        for (int i = 0; i < total; i++) {
+            if (i) [feed appendString:@","];
+            [feed appendFormat:@"{\"videoRenderer\":{\"videoId\":\"%011d\",\"title\":\"Item %d\"}}", i, i];
+        }
+        if (total == 41) [feed appendString:@",{\"continuationItemRenderer\":{\"continuationEndpoint\":"
+                             "{\"continuationCommand\":{\"token\":\"page-two\"}}}}"];
+        [feed appendString:@"]}"];
+        TLJSON *json = parse(feed);
+        TLVideoPage *first = TLReadVideoPage(json, [json field:@"contents" in:1], TLAllVideos, nil);
+        assert([[first items] count] == MIN(total, 40));
+        assert([first hasNext] == (total == 41));
+        TLVideoPage *second = [first nextLocalPage];
+        if (total == 41) {
+            assert([[second items] count] == 1 && [second hasNext]);
+            assert([[[[second items] objectAtIndex:0] objectForKey:@"title"] isEqualToString:@"Item 40"]);
+            assert([second.continuation isEqualToString:@"page-two"] && ![second nextLocalPage]);
+            assert(![[second pageWithoutContinuation] hasNext]);
+            assert([[first items] count] == 40);
+        } else assert(!second);
+    }
+    TLJSON *json = parse(@"{\"onResponseReceivedActions\":[{\"appendContinuationItemsAction\":{\"continuationItems\":["
+                         "{\"videoRenderer\":{\"videoId\":\"abcdefghijk\",\"title\":\"Duplicate\"}},"
+                         "{\"reelItemRenderer\":{\"videoId\":\"abcdefghij1\",\"headline\":\"Short\"}},"
+                         "{\"continuationItemRenderer\":{\"continuationCommand\":{\"token\":\"page-three\"}}}]}}]}");
+    NSSet *seen = [NSSet setWithObject:@"abcdefghijk"];
+    TLVideoPage *home = TLReadVideoPage(json, TLContinuationRoot(json), TLHomeVideos, seen);
+    assert(![[home items] count] && [home.continuation isEqualToString:@"page-three"]);
+    TLVideoPage *shorts = TLReadVideoPage(json, TLContinuationRoot(json), TLShortsOnly, seen);
+    assert([[shorts items] count] == 1 && [shorts hasNext]);
+    json = parse(@"{\"onResponseReceivedEndpoints\":[{\"reloadContinuationItemsCommand\":{\"continuationItems\":["
+                 "{\"compactVideoRenderer\":{\"videoId\":\"abcdefghij2\",\"title\":\"Related\"}}]}}]}");
+    TLVideoPage *related = TLReadVideoPage(json, TLContinuationRoot(json), TLAllVideos, nil);
+    assert([[related items] count] == 1 && ![related hasNext]);
+    json = parse(@"{\"continuationContents\":{\"gridContinuation\":{\"continuations\":["
+                 "{\"nextContinuationData\":{\"continuation\":\"next-grid\"}}]}}}");
+    TLVideoPage *grid = TLReadVideoPage(json, TLContinuationRoot(json), TLAllVideos, nil);
+    assert([grid.continuation isEqualToString:@"next-grid"]);
+    assert(!TLContinuationRoot(parse(@"{\"error\":{}}")));
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     checkLog();
+    checkPages();
     assert([[TLThumbnailURL(@"abcdefghijk") absoluteString] isEqualToString:@"https://i.ytimg.com/vi/abcdefghijk/default.jpg"]);
     NSString *route = @"/abcd1234/";
     assert([TLProxyKey(@"/abcd1234/video.mp4", route) isEqualToString:@"video.mp4"]);

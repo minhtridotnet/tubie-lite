@@ -81,12 +81,16 @@ static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL au
                             @"bytes=0-32767", @"Range", nil];
     TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
     SegmentReader reader = {http, job, 0, "unknown"};
+    int clockPID = -1;
+    const char *clockSource = "unknown";
     int result;
     if (http.status != 200 && http.status != 206) result = audio ? TLAudioHTTP : TLVideoHTTP;
     else if (audio) result = TLProbeAudio(readBytes, &reader, *time);
-    else result = TLProbeVideo(readBytes, &reader, time, combined);
+    else result = TLProbeVideoClock(readBytes, &reader, time, combined, &clockPID, &clockSource);
     if (result == TLMP4) reader.container = "MP4";
     if (![job cancelled]) {
+        if (!audio && result > 0)
+            TLImportantLog(@"HLS video clock PID=%d initial=%s", clockPID, clockSource);
         TLImportantLog(@"HLS %@ probe HTTP=%d container=%s bytes=%d result=%s",
             audio ? @"audio" : @"video", http.status, reader.container, reader.count,
             result > 0 && !audio ? "H264 TS" : TLPairResult(result));

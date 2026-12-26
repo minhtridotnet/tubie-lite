@@ -74,6 +74,8 @@ static NSArray *destinations(void) {
     NSString *input, *token, *query;
     NSMutableDictionary *video;
     NSArray *items;
+    TLVideoPage *currentPage;
+    NSMutableArray *previousPages;
     NSMutableDictionary *images, *loading;
     NSMutableArray *imageOrder;
     TLJob *request, *playback;
@@ -87,7 +89,7 @@ static NSArray *destinations(void) {
     UIButton *retryButton;
     UILabel *titleLabel, *descriptionLabel;
     UIPopoverController *popover;
-    BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable;
+    BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
 - (id)initVideo:(NSDictionary *)item;
@@ -170,6 +172,7 @@ static UIImage *tabImage(NSString *title) {
         images = [[NSMutableDictionary alloc] init];
         loading = [[NSMutableDictionary alloc] init];
         imageOrder = [[NSMutableArray alloc] init];
+        previousPages = [[NSMutableArray alloc] init];
     }
     return self;
 }
@@ -189,6 +192,8 @@ static UIImage *tabImage(NSString *title) {
     [token release];
     [video release];
     [items release];
+    [currentPage release];
+    [previousPages release];
     [images release];
     [loading release];
     [imageOrder release];
@@ -213,7 +218,73 @@ static UIImage *tabImage(NSString *title) {
     [request cancel];
     [request release];
     request = nil;
+    loadingPage = NO;
     [self showStatus:nil loading:NO retry:NO];
+}
+
+- (void)resetPages {
+    [previousPages removeAllObjects];
+    [currentPage release];
+    currentPage = nil;
+}
+
+- (void)showPage:(TLVideoPage *)batch forward:(BOOL)forward {
+    BOOL changingPage = currentPage != nil;
+    if (forward && currentPage) {
+        [previousPages addObject:currentPage];
+        if ([previousPages count] > 3) [previousPages removeObjectAtIndex:0];
+    }
+    [batch retain];
+    [currentPage release];
+    currentPage = batch;
+    if (changingPage) [self clearImages];
+    [self setItems:[batch items]];
+    if (page == Detail && poster.image == placeholder()) [self thumbnail:input];
+    if (changingPage && page == Detail && [self.tableView numberOfRowsInSection:1]) {
+        [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:1]
+                              atScrollPosition:UITableViewScrollPositionTop animated:NO];
+    } else if (page != Detail) [self.tableView setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)loadNextPage {
+    if (request || ![currentPage hasNext]) return;
+    TLVideoPage *local = [currentPage nextLocalPage];
+    if (local) {
+        [self showPage:local forward:YES];
+        return;
+    }
+    NSMutableSet *excluded = [NSMutableSet set];
+    for (TLVideoPage *batch in previousPages)
+        for (NSDictionary *item in [batch items]) [excluded addObject:[item objectForKey:@"id"]];
+    for (NSDictionary *item in items) [excluded addObject:[item objectForKey:@"id"]];
+    TLAction action = page == Detail ? TLRelated : page == Search ? TLSearch : page == Shorts ? TLShorts : TLFeed;
+    loadingPage = YES;
+    request = [[TLJob nextPage:action input:input continuation:currentPage.continuation
+                    excluding:excluded delegate:self] retain];
+    [self.tableView reloadData];
+}
+
+- (void)previousPage {
+    if (![previousPages count]) return;
+    [self cancelRequest];
+    TLVideoPage *batch = [[[previousPages lastObject] retain] autorelease];
+    [previousPages removeLastObject];
+    [self showPage:batch forward:NO];
+}
+
+- (BOOL)isPrevious:(NSIndexPath *)path {
+    return [previousPages count] && path.row == 0 && (page != Detail || path.section == 1);
+}
+
+- (BOOL)isMore:(NSIndexPath *)path {
+    return [currentPage hasNext] && (page != Detail || path.section == 1) &&
+           path.row == (NSInteger)[items count] + ([previousPages count] ? 1 : 0);
+}
+
+- (id)itemAtPath:(NSIndexPath *)path {
+    NSInteger row = path.row - ([previousPages count] ? 1 : 0);
+    if (row < 0 || (NSUInteger)row >= [items count]) return nil;
+    return [items objectAtIndex:row];
 }
 
 - (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry {
@@ -251,12 +322,18 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)retryList {
+    [self resetPages];
     [self setItems:nil];
     [self loadIfNeeded];
 }
 
 - (void)load:(TLAction)action value:(NSString *)value {
     [self cancelRequest];
+    [self resetPages];
+    if (action == TLSearch) {
+        [self clearImages];
+        [self setItems:nil];
+    }
     request = [[TLJob start:action input:value delegate:self] retain];
     [self showStatus:@"Loading\u2026" loading:YES retry:NO];
 }
@@ -398,6 +475,7 @@ static UIImage *tabImage(NSString *title) {
     if (!visible || poster.hidden) poster.image = nil;
     if (!visible && (page == Browse || page == Shorts || page == Search || page == Comments)) {
         [self cancelRequest];
+        [self resetPages];
         [items release];
         items = nil;
         if ([self isViewLoaded]) [self.tableView reloadData];
@@ -414,6 +492,7 @@ static UIImage *tabImage(NSString *title) {
     [query release];
     query = nil;
     [self cancelRequest];
+    [self resetPages];
     [self setItems:nil];
     if ([text length] > 1) [self performSelector:@selector(suggest) withObject:nil afterDelay:0.4];
 }
@@ -617,8 +696,8 @@ static UIImage *tabImage(NSString *title) {
         [images setObject:image ?: (id)[NSNull null] forKey:job.input];
         for (UITableViewCell *cell in [self.tableView visibleCells]) {
             NSIndexPath *path = [self.tableView indexPathForCell:cell];
-            if (!path || (page == Detail && path.section == 0) || path.row >= [items count]) continue;
-            id item = [items objectAtIndex:path.row];
+            if (!path || (page == Detail && path.section == 0)) continue;
+            id item = [self itemAtPath:path];
             if (![item isKindOfClass:[NSDictionary class]] || [input isEqualToString:Channels]) continue;
             NSString *key = [item objectForKey:@"id"];
             if ([key isEqual:job.input]) cell.imageView.image = image ?: placeholder();
@@ -650,19 +729,31 @@ static UIImage *tabImage(NSString *title) {
         return;
     }
     if (job != request) return;
+    TLAction action = job.action;
     [request release];
     request = nil;
     [self showStatus:nil loading:NO retry:NO];
+    if (loadingPage) {
+        loadingPage = NO;
+        if (!result) {
+            [self.tableView reloadData];
+            alert(@"Could not load more videos. Tap Load more\u2026 to retry.");
+        } else if (![[result items] count] && ![result hasNext]) {
+            [self showPage:[currentPage pageWithoutContinuation] forward:NO];
+        } else [self showPage:result forward:YES];
+        return;
+    }
     if (page == Detail) {
         for (NSString *key in [NSArray arrayWithObjects:@"title", @"author", @"description", @"channel", nil])
             if ([[result objectForKey:key] length]) [video setObject:[result objectForKey:key] forKey:key];
         [token release];
         token = [[result objectForKey:@"comments"] copy];
         [self layoutDetail];
-        [self setItems:[result objectForKey:@"related"]];
+        [self showPage:[result objectForKey:@"related"] forward:NO];
     } else {
-        [self setItems:result];
-        if (![items count] && job.action != TLSuggest) {
+        if (action == TLFeed || action == TLSearch || action == TLShorts) [self showPage:result forward:NO];
+        else [self setItems:result];
+        if (![items count] && ![currentPage hasNext] && action != TLSuggest) {
             NSString *text = !result ? @"Could not load" : page == Comments ? @"No comments available" : @"No videos available";
             [self showStatus:text loading:NO retry:YES];
         }
@@ -674,15 +765,17 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    return page == Detail && section == 0 ? 1 : [items count];
+    if (page == Detail && section == 0) return 1;
+    return [items count] + ([previousPages count] ? 1 : 0) + ([currentPage hasNext] ? 1 : 0);
 }
 
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
-    return page == Detail && section == 1 && [items count] ? @"Related videos" : nil;
+    return page == Detail && section == 1 && ([items count] || [currentPage hasNext]) ? @"Related videos" : nil;
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
-    if (page == Search && [[items objectAtIndex:path.row] isKindOfClass:[NSString class]]) return 44;
+    if ([self isPrevious:path] || [self isMore:path]) return 44;
+    if (page == Search && [[self itemAtPath:path] isKindOfClass:[NSString class]]) return 44;
     if (page != Comments) return table.rowHeight;
     NSString *text = [items objectAtIndex:path.row];
     return MAX(44, [text sizeWithFont:[UIFont systemFontOfSize:15] constrainedToSize:CGSizeMake(table.bounds.size.width-30, 10000) lineBreakMode:UILineBreakModeWordWrap].height + 20);
@@ -722,12 +815,19 @@ static UIImage *tabImage(NSString *title) {
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleBlue;
     if (page == Detail && path.section == 0) {
-        cell.textLabel.text = [token length] ? @"Comments" : @"Comments unavailable";
+        cell.textLabel.text = [token length] ? @"Comments" : (request && !loadingPage) ? @"Comment" : @"Comments unavailable";
         if ([token length]) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         else cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    id item = [items objectAtIndex:path.row];
+    if ([self isPrevious:path] || [self isMore:path]) {
+        BOOL back = [self isPrevious:path];
+        cell.textLabel.text = back ? @"Previous" : loadingPage ? @"Loading\u2026" : @"Load more\u2026";
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:16];
+        if (!back && loadingPage) cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    id item = [self itemAtPath:path];
     if ([item isKindOfClass:[NSString class]]) {
         cell.textLabel.text = item;
         if (page == Menu || page == Library) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -777,7 +877,9 @@ static UIImage *tabImage(NSString *title) {
         if ([token length]) [app() open:[[[TLPage alloc] initWithPage:Comments title:@"Comments" value:token] autorelease]];
         return;
     }
-    id item = [items objectAtIndex:path.row];
+    if ([self isPrevious:path]) return [self previousPage];
+    if ([self isMore:path]) return [self loadNextPage];
+    id item = [self itemAtPath:path];
     if (page == Interval) {
         [defaults() setInteger:[item intValue] forKey:@"SkipInterval"];
         [self.navigationController popViewControllerAnimated:YES];

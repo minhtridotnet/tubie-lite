@@ -140,7 +140,8 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
 }
 
 @interface TLJob ()
-+ (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target;
++ (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants
+    continuation:(NSString *)token excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target;
 - (id)load;
 - (TLStream *)resolve;
 @end
@@ -149,15 +150,23 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
 @synthesize action, input, playbackFailure;
 
 + (TLJob *)start:(TLAction)kind input:(NSString *)value delegate:(id<TLJobDelegate>)target {
-    return [self start:kind input:value candidates:nil delegate:target];
+    return [self start:kind input:value candidates:nil continuation:nil excluding:nil delegate:target];
 }
 
 + (TLJob *)retry:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target {
-    return [self start:TLRetryHLS input:value candidates:variants delegate:target];
+    return [self start:TLRetryHLS input:value candidates:variants continuation:nil excluding:nil delegate:target];
 }
 
-+ (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target {
++ (TLJob *)nextPage:(TLAction)kind input:(NSString *)value continuation:(NSString *)token
+          excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target {
+    return [self start:kind input:value candidates:nil continuation:token excluding:excluded delegate:target];
+}
+
++ (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants
+    continuation:(NSString *)token excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target {
     TLJob *job = [[[self alloc] init] autorelease];
+    job->continuation = [token copy];
+    job->excludedIDs = [excluded copy];
     job->candidates = [variants retain];
     job->action = kind;
     job->input = [value copy];
@@ -174,6 +183,8 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     [delegate release];
     [result release];
     [candidates release];
+    [continuation release];
+    [excludedIDs release];
     [super dealloc];
 }
 
@@ -206,7 +217,7 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     if (![self cancelled]) {
         static NSString * const actions[] = {@"feed", @"search", @"shorts", @"suggest", @"detail",
-                                             @"comments", @"play", @"retry-hls", @"thumbnail"};
+                                             @"comments", @"play", @"retry-hls", @"thumbnail", @"related"};
         TLLog(@"job action=%@ queue=%ldms", actions[action], TLMillisSince(queued));
         result = [[self load] retain];
         TLLog(@"job action=%@ success=%d cancelled=%d elapsed=%ldms", actions[action], result != nil, [self cancelled], TLMillisSince(start));
@@ -219,7 +230,39 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
     [pool drain];
 }
 
+- (TLVideoPage *)loadContinuation {
+    NSString *endpoint = action == TLFeed ? @"browse" : action == TLRelated ? @"next" : @"search";
+    TLVideoFilter filter = action == TLShorts ? TLShortsOnly :
+        action == TLFeed && [input isEqualToString:@"FEwhat_to_watch"] ? TLHomeVideos : TLAllVideos;
+    NSString *token = continuation;
+    NSMutableSet *visited = [NSMutableSet set];
+    // Skip empty filtered batches without following a repeated token indefinitely.
+    for (int attempt = 0; attempt < 3 && ![self cancelled]; attempt++) {
+        [visited addObject:token];
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        TLJSON *json = call(endpoint, [@"\"continuation\":" stringByAppendingString:quote(token)], Web, NULL);
+        int root = TLContinuationRoot(json);
+        TLVideoPage *batch = root ? [TLReadVideoPage(json, root, filter, excludedIDs) retain] : nil;
+        [pool drain];
+        if (!batch) return nil;
+        if ([batch.continuation length] && [visited containsObject:batch.continuation]) {
+            TLVideoPage *last = [batch pageWithoutContinuation];
+            [batch release];
+            return last;
+        }
+        if ([[batch items] count] || ![batch hasNext]) return [batch autorelease];
+        if (attempt == 2) {
+            [batch release];
+            return nil;
+        }
+        token = [[batch.continuation retain] autorelease];
+        [batch release];
+    }
+    return nil;
+}
+
 - (id)load {
+    if ([continuation length]) return [self loadContinuation];
     if (action == TLThumbnail) {
         NSData *image = [TLHTTP fetch:TLThumbnailURL(input) headers:nil body:nil limit:64*1024];
         if (!image) TLImportantLog(@"thumbnail failed video=%@", input);
@@ -244,9 +287,9 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
         TLJSON *j = call(@"search", [@"\"query\":" stringByAppendingString:quote(input)], Web, NULL);
         if (!j) return nil;
         NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
-        NSArray *items = TLVideos(j, [j field:@"contents" in:1], action == TLShorts ? TLShortsOnly : TLAllVideos);
-        TLLog(@"search shorts=%d results=%lu extract=%ldms", action == TLShorts, (unsigned long)[items count], TLMillisSince(start));
-        return items;
+        TLVideoPage *batch = TLReadVideoPage(j, [j field:@"contents" in:1], action == TLShorts ? TLShortsOnly : TLAllVideos, nil);
+        TLLog(@"search shorts=%d results=%lu extract=%ldms", action == TLShorts, (unsigned long)[[batch items] count], TLMillisSince(start));
+        return batch;
     }
     if (action == TLFeed) {
         NSArray *ids = [NSArray arrayWithObject:input];
@@ -263,13 +306,13 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
             TLJSON *j = call(@"browse", [@"\"browseId\":" stringByAppendingString:quote(browse)], Web, NULL);
             if (j) received = YES;
             NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
-            NSArray *items = [TLVideos(j, [j field:@"contents" in:1], home ? TLHomeVideos : TLAllVideos) retain];
-            TLLog(@"browse results=%lu extract=%ldms", (unsigned long)[items count], TLMillisSince(start));
+            TLVideoPage *batch = [TLReadVideoPage(j, [j field:@"contents" in:1], home ? TLHomeVideos : TLAllVideos, nil) retain];
+            TLLog(@"browse results=%lu extract=%ldms", (unsigned long)[[batch items] count], TLMillisSince(start));
             [page drain];
-            if ([items count]) return [items autorelease];
-            [items release];
+            if ([[batch items] count] || [batch hasNext]) return [batch autorelease];
+            [batch release];
         }
-        return received ? [NSArray array] : nil;
+        return received ? TLReadVideoPage(nil, 0, TLAllVideos, nil) : nil;
     }
     if (action == TLComments) {
         TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, NULL);
@@ -291,7 +334,8 @@ static int validatePlaylist(NSURL *url, NSString *agent, BOOL legacy, BOOL probe
         if (!j) return nil;
         return [NSDictionary dictionaryWithObjectsAndKeys:[j text:description] ?: @"", @"description",
                 title ?: @"", @"title", author ?: @"", @"author", channel, @"channel",
-                commentToken(j, 1) ?: @"", @"comments", TLVideos(j, [j find:@"secondaryResults" in:1], TLAllVideos), @"related", nil];
+                commentToken(j, 1) ?: @"", @"comments",
+                TLReadVideoPage(j, [j find:@"secondaryResults" in:1], TLAllVideos, nil), @"related", nil];
     }
     return [self resolve];
 }

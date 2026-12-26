@@ -12,7 +12,8 @@ typedef struct {
     int pid, outputPID, counter, packed, available;
     int clockPID, hasClock;
     unsigned char clockPacket[Packet];
-    int64_t time;
+    int64_t time, decodeTime, lastClock;
+    int hasDTS, generatedClock;
     unsigned rate, remainder;
 } Track;
 
@@ -216,6 +217,25 @@ static int64_t timestamp(const unsigned char *p) {
            ((p[2] & 254) << 14) | (p[3] << 7) | (p[4] >> 1);
 }
 
+static int64_t difference(int64_t a, int64_t b) {
+    return (int64_t)((a-b+INT64_C(0x100000000)) & ClockMask) - INT64_C(0x100000000);
+}
+
+static int validTimestamp(const unsigned char *p, int prefix) {
+    return (p[0] >> 4) == prefix && (p[0] & p[2] & p[4] & 1);
+}
+
+static int hasPCR(const unsigned char *p) {
+    return (p[3] & 0x20) && p[4] >= 7 && (p[5] & 0x10);
+}
+
+static void removePCR(unsigned char *p) {
+    // Preserve any optional adaptation fields following the clock and keep the payload in place.
+    p[5] &= ~0x10;
+    memmove(p+6, p+12, p[4]-7);
+    memset(p+p[4]-1, 0xff, 6);
+}
+
 static int nextPacket(Track *track) {
     unsigned char *p = track->packet;
     for (;;) {
@@ -224,8 +244,7 @@ static int nextPacket(Track *track) {
         int pos = payload(p);
         if (pos < 0) return TLBadPacket;
         int pid = packetPID(p);
-        if (track->outputPID == VideoPID && pid == track->clockPID &&
-            (p[3] & 0x20) && p[4] >= 7 && (p[5] & 0x10)) {
+        if (hasPCR(p) && track->outputPID == VideoPID && pid == track->clockPID && pid != 8191) {
             track->hasClock = 1;
             if (pid != track->pid || pos == Packet) {
                 // Carry the source PCR on the output video PID without its original payload.
@@ -238,7 +257,7 @@ static int nextPacket(Track *track) {
                 memcpy(track->clockPacket, p, Packet);
                 continue;
             }
-        }
+        } else if (hasPCR(p) && pid == track->pid) removePCR(p);
         if (pid != track->pid || pos == Packet) continue;
         if (!(p[1] & 0x40)) {
             if (track->available) return 1;
@@ -249,8 +268,14 @@ static int nextPacket(Track *track) {
             return TLBadPacket;
         if (!(p[pos+7] & 0x80) || p[pos+8] < 5 || pos+9+p[pos+8] > Packet) return TLNoTimestamp;
         const unsigned char *pts = p+pos+9;
-        if (!(pts[0] & pts[2] & pts[4] & 1)) return TLNoTimestamp;
+        track->hasDTS = (p[pos+7] & 0x40) != 0;
+        if (!validTimestamp(pts, track->hasDTS ? 3 : 2)) return TLNoTimestamp;
         track->time = timestamp(pts);
+        track->decodeTime = track->time;
+        if (track->hasDTS) {
+            if (p[pos+8] < 10 || !validTimestamp(pts+5, 1)) return TLNoTimestamp;
+            track->decodeTime = timestamp(pts+5);
+        }
         int start = pos+9+p[pos+8];
         if (!track->available && track->outputPID == AudioPID) {
             if (start+2 > Packet || p[start] != 0xff || (p[start+1] & 0xf6) != 0xf0) return TLBadAudio;
@@ -357,8 +382,23 @@ static int writeFrame(Track *audio, Output *out) {
     return next < 0 ? TLBadAudio : next;
 }
 
+static int generateClock(Track *track, Output *out) {
+    int64_t time = track->decodeTime;
+    // Presentation order may differ from decode order. Never run a generated clock backwards.
+    if (track->generatedClock && difference(time, track->lastClock) <= 0) return 1;
+    uint64_t base = (uint64_t)time & ClockMask;
+    unsigned char packet[Packet] = {0x47, 1, 0, 0x20 | ((track->counter-1) & 15), 183, 0x10,
+                                    base >> 25, base >> 17, base >> 9, base >> 1,
+                                    ((base & 1) << 7) | 0x7e, 0};
+    memset(packet+12, 0xff, Packet-12);
+    track->generatedClock = 1;
+    track->lastClock = time;
+    return emit(out, packet);
+}
+
 static int advance(Track *track, Output *out) {
     if (track->packed) return writeFrame(track, out);
+    if (track->outputPID == VideoPID && !track->hasClock && !generateClock(track, out)) return TLWriteFailed;
     unsigned char *p = track->packet;
     do {
         p[1] = (p[1] & 0xe0) | (track->outputPID >> 8);
@@ -370,10 +410,6 @@ static int advance(Track *track, Output *out) {
         if (status != 1) return status;
     } while (!(p[1] & 0x40));
     return 1;
-}
-
-static int64_t difference(int64_t a, int64_t b) {
-    return (int64_t)((a-b+INT64_C(0x100000000)) & ClockMask) - INT64_C(0x100000000);
 }
 
 static int prepareVideo(Track *video, int requireAudio) {
@@ -389,7 +425,6 @@ static int prepareVideo(Track *video, int requireAudio) {
     status = nextPacket(video);
     if (status < 0) return status;
     if (!status) return TLNoTimestamp;
-    if (video->clockPID != video->pid && !video->hasClock) return TLNoClock;
     video->available = 1;
     return 1;
 }
@@ -419,11 +454,20 @@ static int prepareAudio(Track *audio, int64_t videoTime) {
     return audio->packed ? TLPairPackedAAC : TLPairTS;
 }
 
-int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio) {
+int TLProbeVideoClock(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
+                      int *clockPID, const char **clockSource) {
     Track track = {.read=readBytes, .input=video, .outputPID=VideoPID};
     int result = prepareVideo(&track, requireAudio);
-    if (result > 0) *time = track.time;
+    if (result > 0) {
+        *time = track.time;
+        if (clockPID) *clockPID = track.clockPID;
+        if (clockSource) *clockSource = track.hasClock ? "source PCR" : track.hasDTS ? "DTS" : "PTS";
+    }
     return result;
+}
+
+int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio) {
+    return TLProbeVideoClock(readBytes, video, time, requireAudio, NULL, NULL);
 }
 
 int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime) {

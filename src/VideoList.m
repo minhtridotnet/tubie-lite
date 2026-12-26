@@ -32,8 +32,23 @@ static BOOL shortMarker(TLJSON *j, int node) {
     return [j find:@"reelWatchEndpoint" in:command] != 0;
 }
 
-static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *seen, TLVideoFilter filter) {
-    if (!node || [items count] >= 40) return;
+static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *seen,
+                   TLVideoFilter filter, NSString **continuation) {
+    if (!node) return;
+    int renderer = [j field:@"continuationItemRenderer" in:node];
+    if (renderer) {
+        int command = [j find:@"continuationCommand" in:renderer];
+        int endpoint = [j field:@"continuationEndpoint" in:renderer];
+        NSString *value = [j string:[j field:@"token" in:(command ?: endpoint)]];
+        if ([value length]) *continuation = value;
+        return;
+    }
+    int next = [j field:@"nextContinuationData" in:node];
+    if (next) {
+        NSString *value = [j string:[j field:@"continuation" in:next]];
+        if ([value length]) *continuation = value;
+        return;
+    }
     if (filter == TLHomeVideos) {
         int shelf = [j field:@"richShelfRenderer" in:node];
         if ([j field:@"reelShelfRenderer" in:node] || [j field:@"shortsShelfRenderer" in:node] ||
@@ -75,12 +90,66 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
             return;
         }
     }
-    for (int child = [j first:node]; child && [items count] < 40; child = [j next:child])
-        videos(j, child, items, seen, filter);
+    for (int child = [j first:node]; child; child = [j next:child])
+        videos(j, child, items, seen, filter, continuation);
+}
+
+enum { PageSize = 40 };
+
+@implementation TLVideoPage
+@synthesize continuation;
+
+- (id)initWithVideos:(NSArray *)list offset:(NSUInteger)start continuation:(NSString *)token {
+    if ((self = [super init])) {
+        videos = [list retain];
+        offset = start;
+        continuation = [token copy];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [videos release];
+    [continuation release];
+    [super dealloc];
+}
+
+- (NSArray *)items {
+    NSUInteger size = MIN((NSUInteger)PageSize, [videos count]-offset);
+    return [videos subarrayWithRange:NSMakeRange(offset, size)];
+}
+
+- (BOOL)hasNext {
+    return offset + PageSize < [videos count] || [continuation length] > 0;
+}
+
+- (TLVideoPage *)nextLocalPage {
+    if (offset + PageSize >= [videos count]) return nil;
+    return [[[TLVideoPage alloc] initWithVideos:videos offset:offset+PageSize continuation:continuation] autorelease];
+}
+
+- (TLVideoPage *)pageWithoutContinuation {
+    return [[[TLVideoPage alloc] initWithVideos:videos offset:offset continuation:nil] autorelease];
+}
+@end
+
+TLVideoPage *TLReadVideoPage(TLJSON *json, int root, TLVideoFilter filter, NSSet *excluded) {
+    NSMutableArray *items = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    if (excluded) [seen unionSet:excluded];
+    NSString *token = nil;
+    videos(json, root, items, seen, filter, &token);
+    return [[[TLVideoPage alloc] initWithVideos:items offset:0 continuation:token] autorelease];
+}
+
+int TLContinuationRoot(TLJSON *json) {
+    int root = [json field:@"onResponseReceivedActions" in:1];
+    if (!root) root = [json field:@"onResponseReceivedEndpoints" in:1];
+    if (!root) root = [json field:@"onResponseReceivedCommands" in:1];
+    if (!root) root = [json field:@"continuationContents" in:1];
+    return root ?: [json field:@"contents" in:1];
 }
 
 NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter) {
-    NSMutableArray *items = [NSMutableArray array];
-    videos(json, root, items, [NSMutableSet set], filter);
-    return items;
+    return [TLReadVideoPage(json, root, filter, nil) items];
 }
