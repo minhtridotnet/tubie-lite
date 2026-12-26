@@ -401,7 +401,6 @@ static UIImage *tabImage(NSString *title) {
                                    [UIDevice currentDevice].systemVersion], nil], nil]];
     } else if (page == Search) {
         search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
-        search.enablesReturnKeyAutomatically = NO;
         search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         search.text = query;
         search.delegate = self;
@@ -558,6 +557,21 @@ static UIImage *tabImage(NSString *title) {
 - (void)showRecentSearches {
     showingRecent = YES;
     [self setItems:library(RecentSearches)];
+}
+
+// The 5.1 SDK exposes the return-key setting on UITextField.
+static UITextField *searchFieldInView(UIView *view) {
+    if ([view isKindOfClass:[UITextField class]]) return (UITextField *)view;
+    for (UIView *child in view.subviews) {
+        UITextField *field = searchFieldInView(child);
+        if (field) return field;
+    }
+    return nil;
+}
+
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)bar {
+    UITextField *field = searchFieldInView(bar);
+    field.enablesReturnKeyAutomatically = NO;
 }
 
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
