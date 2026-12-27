@@ -48,6 +48,9 @@ const char *TLPairResult(int result) {
         case TLEncrypted: return "encrypted HLS is unsupported";
         case TLNoCombinedAudio: return "no compatible audio in MPEG-TS";
         case TLStorageFailed: return "temporary segment storage failed";
+        case TLNoParameters: return "missing or invalid H.264 parameter sets";
+        case TLQualityUnavailable: return "selected resolution unavailable";
+        case TLBadMP4: return "invalid or incomplete progressive MP4";
         default: return "output interrupted";
     }
 }
@@ -516,16 +519,69 @@ static int prepareAudio(Track *audio, int64_t videoTime) {
     return audio->packed ? TLPairPackedAAC : TLPairTS;
 }
 
-int TLProbeVideoClock(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
-                      int *clockPID, const char **clockSource) {
+// Only the first access unit is needed. Track start codes and parameter sets across TS boundaries.
+static int parameters(Track *track, TLVideoInfo *info) {
+    unsigned char nal[1024];
+    int used = 0, zeros = 0, capturing = 0, header = 0;
+    for (int packet = 0; packet < 174; packet++) {
+        unsigned char *p = track->packet;
+        int pos = payload(p);
+        if (pos < 0) return TLBadPacket;
+        if (pos < Packet && (p[1] & 0x40)) {
+            if (pos+9 > Packet) return TLBadPacket;
+            pos += 9 + p[pos+8];
+        }
+        for (int i = pos; i < Packet; i++) {
+            if (!p[i]) {
+                zeros++;
+                continue;
+            }
+            if (p[i] == 1 && zeros >= 2) {
+                if (capturing) {
+                    int status = TLVideoParameter(info, nal, (size_t)used);
+                    if (status < 0 || info->hasPPS) return status;
+                }
+                zeros = used = capturing = 0;
+                header = 1;
+                continue;
+            }
+            if (header) {
+                int type = p[i] & 31;
+                if (type >= 1 && type <= 5) return TLNoParameters;
+                capturing = type == 7 || type == 8;
+                header = 0;
+            }
+            if (capturing) {
+                if (used + zeros >= (int)sizeof(nal)) return TLNoParameters;
+                memset(nal+used, 0, (size_t)zeros);
+                used += zeros;
+                nal[used++] = p[i];
+            }
+            zeros = 0;
+        }
+        int status = nextPacket(track);
+        if (status < 0) return status;
+        if (!status) break;
+    }
+    return TLNoParameters;
+}
+
+int TLProbeVideoProfile(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
+                        int *clockPID, const char **clockSource, TLVideoInfo *info) {
     Track track = {.read=readBytes, .input=video, .outputPID=VideoPID};
     int result = prepareVideo(&track, requireAudio);
     if (result > 0) {
         *time = track.time;
         if (clockPID) *clockPID = track.clockPID;
         if (clockSource) *clockSource = track.hasClock ? "source PCR" : track.hasDTS ? "DTS" : "PTS";
+        if (info) result = parameters(&track, info);
     }
     return result;
+}
+
+int TLProbeVideoClock(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
+                      int *clockPID, const char **clockSource) {
+    return TLProbeVideoProfile(readBytes, video, time, requireAudio, clockPID, clockSource, NULL);
 }
 
 int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio) {

@@ -1,5 +1,7 @@
 #import "Media.h"
 #import "Transport.h"
+#import "Diagnostics.h"
+#import "YouTube.h"
 #include <math.h>
 #include <string.h>
 
@@ -7,11 +9,14 @@
 @synthesize url, audio, client, agent, format, variant, duration, expires;
 @synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat, height, codecs, frameRate;
 @synthesize alternatives, videoList, audioList;
+@synthesize inspect, strictProfile, bandwidth, resolution, rendition, requestedHeight;
 - (void)dealloc {
     [url release];
     [audio release];
     [client release];
     [codecs release];
+    [resolution release];
+    [rendition release];
     [agent release];
     [format release];
     [variant release];
@@ -22,6 +27,107 @@
     [super dealloc];
 }
 @end
+
+NSArray *TLClientOrder(NSArray *saved, BOOL live) {
+    NSArray *standard = live ?
+        [NSArray arrayWithObjects:@"ANDROID", @"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", @"IOS", nil] :
+        [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", @"IOS", @"ANDROID", nil];
+    NSMutableArray *order = [NSMutableArray array];
+    for (id name in saved)
+        if ([standard containsObject:name] && ![order containsObject:name]) [order addObject:name];
+    for (NSString *name in standard)
+        if (![order containsObject:name]) [order addObject:name];
+    return order;
+}
+
+BOOL TLIsLiveRecording(TLJSON *json, BOOL hint) {
+    int details = [json field:@"videoDetails" in:1];
+    int micro = [json field:@"playerMicroformatRenderer" in:[json field:@"microformat" in:1]];
+    if ([json field:@"liveBroadcastDetails" in:micro] ||
+        [[json string:[json field:@"isLive" in:details]] boolValue]) return YES;
+    NSString *live = [json string:[json field:@"isLiveContent" in:details]];
+    return live ? [live boolValue] : hint;
+}
+
+int TLResolution(void) {
+    int height = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"Resolution"];
+    return height == 144 || height == 240 || height == 360 ? height : 0;
+}
+
+NSURL *TLTubeRepairURL(NSString *pattern, NSString *videoID, int height) {
+    if (![pattern hasPrefix:@"https://"] || [pattern length] > 2048 || !TLVideoID(videoID) ||
+        [pattern rangeOfString:@"{id}"].location == NSNotFound ||
+        [pattern rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound)
+        return nil;
+    NSRange path = [pattern rangeOfString:@"/" options:0 range:NSMakeRange(8, [pattern length]-8)];
+    if (path.location == NSNotFound || [[pattern substringToIndex:path.location] rangeOfString:@"{"].location != NSNotFound)
+        return nil;
+    NSString *value = [pattern stringByReplacingOccurrencesOfString:@"{id}" withString:videoID];
+    value = [value stringByReplacingOccurrencesOfString:@"{height}" withString:
+             height ? [NSString stringWithFormat:@"%d", height] : @"auto"];
+    if ([value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"{}#\\"]].location != NSNotFound)
+        return nil;
+    NSURL *url = [NSURL URLWithString:value];
+    if (![[url host] length] || [url user] || [url password] || ([url port] && [[url port] intValue] != 443) ||
+        ![[url path] length]) return nil;
+    return url;
+}
+
+int TLRepairFormat(NSData *prefix) {
+    const unsigned char *p = [prefix bytes];
+    if ([prefix length] >= 8 && !memcmp(p, "#EXTM3U", 7) && (p[7] == '\r' || p[7] == '\n')) {
+        NSString *text = [[[NSString alloc] initWithData:prefix encoding:NSISOLatin1StringEncoding] autorelease];
+        if ([text rangeOfString:@"#EXTINF:"].location != NSNotFound ||
+            [text rangeOfString:@"#EXT-X-TARGETDURATION:"].location != NSNotFound) return TLMediaHLS;
+        return TLMasterHLS;
+    }
+    if ([prefix length] >= 12 && !memcmp(p+4, "ftyp", 4)) return TLDirectMP4;
+    return 0;
+}
+
+static NSMutableDictionary *rejections;
+static NSString *rejectionKey(NSString *videoID, TLStream *stream) {
+    if (!stream || ![[NSUserDefaults standardUserDefaults] boolForKey:@"SkipFailedStreams"]) return nil;
+    return [NSString stringWithFormat:@"%@|%@|%@", videoID, stream.client, stream.rendition ?: stream.format];
+}
+
+int TLStreamRejection(NSString *videoID, TLStream *stream) {
+    NSString *key = rejectionKey(videoID, stream);
+    if (!key) return 0;
+    @synchronized([TLStream class]) {
+        return [[rejections objectForKey:key] intValue];
+    }
+}
+
+void TLRejectStream(NSString *videoID, TLStream *stream, int reason) {
+    NSString *key = rejectionKey(videoID, stream);
+    if (!key) return;
+    @synchronized([TLStream class]) {
+        if (!rejections) rejections = [[NSMutableDictionary alloc] init];
+        [rejections setObject:[NSNumber numberWithInt:reason] forKey:key];
+    }
+}
+
+NSString *TLLegacyMaster(TLStream *stream) {
+    return [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=%d\nvideo.m3u8\n",
+            stream.bandwidth > 0 ? stream.bandwidth : 500000];
+}
+
+int TLApplyVideoInfo(TLStream *stream, TLVideoInfo *info, int status) {
+    TLLog(@"H264 client=%@ profile_idc=%d constraints=0x%02x level_idc=%d size=%dx%d CABAC=%d weighted_pred_flag=%d weighted_bipred_idc=%d groups=%d interlaced=%d",
+          stream.client, info->profile, info->flags, info->level, info->width, info->height,
+          info->cabac, info->weightedPred, info->weightedBipred, info->groups, info->interlaced);
+    if (status < 0) return status;
+    int height = MIN(info->width, info->height);
+    if (height < 144 || height > 360 || MAX(info->width, info->height) > 640 ||
+        (stream.requestedHeight && stream.requestedHeight != height)) return TLQualityUnavailable;
+    if (stream.height && stream.height != height) return TLBadVideo;
+    stream.height = height;
+    stream.resolution = [NSString stringWithFormat:@"%dx%d", info->width, info->height];
+    if (!stream.codecs) stream.codecs = [NSString stringWithFormat:@"avc1.%02x%02x%02x",
+                                         info->profile, info->flags, info->level];
+    return status;
+}
 
 double TLSeekTime(double position, double duration, int seconds) {
     if (!isfinite(position) || position < 0 || !isfinite(duration) || duration <= 0) return -1;
@@ -140,8 +246,7 @@ NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix) {
             return @"unexpected range";
     }
     if ([prefix length] < 12) return @"short response";
-    const unsigned char *p = [prefix bytes];
-    if (memcmp(p+4, "ftyp", 4)) return @"missing MP4 header";
+    if (TLRepairFormat(prefix) != TLDirectMP4) return @"missing MP4 header";
     return nil;
 }
 
@@ -202,13 +307,19 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
         info = nil;
         NSString *group = [a objectForKey:@"AUDIO"];
         NSURL *sound = group ? [audio objectForKey:group] : nil;
-        if (group && ![ranks objectForKey:group]) continue;
         NSString *codecs = [a objectForKey:@"CODECS"];
         NSArray *dimensions = [[a objectForKey:@"RESOLUTION"] componentsSeparatedByString:@"x"];
+        NSString *resolution = [a objectForKey:@"RESOLUTION"];
+        NSString *bandwidth = [a objectForKey:@"BANDWIDTH"];
+        TLLog(@"#EXT-X-STREAM-INF:BANDWIDTH=%@,RESOLUTION=%@,CODECS=\"%@\"", bandwidth ?: @"missing",
+              resolution ?: @"missing", codecs ?: @"missing");
+        if (group && ![ranks objectForKey:group]) continue;
         BOOL probe = legacy && !sound && !compatible(codecs, NO);
         if ([dimensions count] != 2) continue;
         if (!compatible(codecs, sound != nil || probe) && !(legacy && ![codecs length])) continue;
-        int height = MIN([[dimensions objectAtIndex:0] intValue], [[dimensions objectAtIndex:1] intValue]);
+        if ([resolution rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789x"] invertedSet]].location != NSNotFound) continue;
+        int width = [[dimensions objectAtIndex:0] intValue], rows = [[dimensions objectAtIndex:1] intValue];
+        int height = MIN(width, rows);
         if (height < 144 || height > 360 || [[a objectForKey:@"FRAME-RATE"] doubleValue] > 30.1) continue;
         NSURL *url = resolve(line, base);
         if (!url) continue;
@@ -218,11 +329,16 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
         stream.legacy = legacy;
         stream.needsTrackProbe = probe;
         stream.height = height;
+        stream.resolution = resolution;
+        stream.bandwidth = MAX(0, [bandwidth intValue]);
+        // Signed media URLs change between requests. Keep only the stable rendition attributes.
+        stream.rendition = [NSString stringWithFormat:@"HLS|%@|%@|%d|%d|%@", resolution, codecs ?: @"",
+                            stream.bandwidth, sound != nil, [a objectForKey:@"FRAME-RATE"] ?: @""];
         stream.codecs = codecs;
         stream.frameRate = [[a objectForKey:@"FRAME-RATE"] doubleValue];
         stream.format = [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
         stream.variant = [NSString stringWithFormat:@"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%@,CODECS=\"%@\"%@",
-                          MAX(1, [[a objectForKey:@"BANDWIDTH"] intValue]), [a objectForKey:@"RESOLUTION"],
+                          MAX(1, stream.bandwidth), resolution,
                           codecs ?: @"", sound ? @",AUDIO=\"audio\"" : @""];
         int score = (group ? [[ranks objectForKey:group] intValue] : 1) * 1000 + height;
         if (legacy && sound) score -= 5000;
@@ -238,8 +354,16 @@ NSArray *TLPreferBaseline(NSArray *variants) {
     NSMutableArray *preferred = [NSMutableArray array];
     NSMutableArray *fallback = [NSMutableArray array];
     for (TLStream *candidate in variants) {
-        if (baselineAAC(candidate.codecs)) [preferred addObject:candidate];
-        else [fallback addObject:candidate];
+        NSMutableArray *bucket = baselineAAC(candidate.codecs) ? preferred : fallback;
+        NSUInteger index = [bucket count];
+        if (candidate.bandwidth > 0 && candidate.bandwidth <= 500000) {
+            index = 0;
+            for (TLStream *other in bucket) {
+                if (!other.bandwidth || other.bandwidth > 500000) break;
+                index++;
+            }
+        }
+        [bucket insertObject:candidate atIndex:index];
     }
     [preferred addObjectsFromArray:fallback];
     return preferred;
@@ -247,6 +371,7 @@ NSArray *TLPreferBaseline(NSArray *variants) {
 
 NSArray *TLLowerVariants(TLStream *selected) {
     NSMutableArray *lower = [NSMutableArray array];
+    if (selected.requestedHeight) return lower;
     for (TLStream *candidate in selected.alternatives) {
         if (candidate.height < 144 || candidate.height >= selected.height) continue;
         BOOL sameClient = [candidate.client isEqualToString:selected.client];

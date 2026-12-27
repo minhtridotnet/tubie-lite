@@ -13,12 +13,24 @@ enum {
     TLMP4 = -5, TLUnknownContainer = -6, TLTruncated = -7, TLBadPacket = -8,
     TLNoMap = -9, TLNoVideo = -10, TLNoAudio = -11, TLBadProfile = -12,
     TLNoTimestamp = -13, TLNoClock = -14, TLVideoHTTP = -15, TLAudioHTTP = -16,
-    TLBadPlaylist = -17, TLEncrypted = -18, TLNoCombinedAudio = -19, TLStorageFailed = -20
+    TLBadPlaylist = -17, TLEncrypted = -18, TLNoCombinedAudio = -19, TLStorageFailed = -20,
+    TLNoParameters = -21, TLQualityUnavailable = -22, TLBadMP4 = -23
 };
 
 int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio);
 int TLProbeVideoClock(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
                       int *clockPID, const char **clockSource);
+typedef struct {
+    int legacy, profile, flags, level, width, height;
+    int cabac, weightedPred, weightedBipred, groups, interlaced;
+    int spsID, hasPPS;
+} TLVideoInfo;
+
+int TLVideoParameter(TLVideoInfo *info, const unsigned char *nal, size_t size);
+int TLProbeVideoProfile(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
+                        int *clockPID, const char **clockSource, TLVideoInfo *info);
+typedef int (*TLReadAt)(void *source, int64_t offset, void *bytes, int length);
+int TLInspectMP4(TLReadAt readAt, void *source, TLVideoInfo *info);
 int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime);
 int TLInspectTracks(const unsigned char *bytes, size_t length);
 typedef struct {

@@ -7,7 +7,9 @@
     NSString *client, *agent, *format, *variant, *duration;
     NSTimeInterval expires;
     BOOL legacy, needsTrackProbe, backgroundAudio;
-    int audioFormat, height;
+    BOOL inspect, strictProfile;
+    int audioFormat, height, bandwidth, requestedHeight;
+    NSString *resolution, *rendition;
     NSString *codecs;
     double frameRate;
     NSArray *alternatives;
@@ -17,13 +19,25 @@
 @property(nonatomic,copy) NSString *client, *agent, *format, *variant, *duration;
 @property(nonatomic,assign) NSTimeInterval expires;
 @property(nonatomic,assign) BOOL legacy, needsTrackProbe, backgroundAudio;
-@property(nonatomic,assign) int audioFormat, height;
+@property(nonatomic,assign) BOOL inspect, strictProfile;
+@property(nonatomic,assign) int audioFormat, height, bandwidth, requestedHeight;
+@property(nonatomic,copy) NSString *resolution, *rendition;
 @property(nonatomic,copy) NSString *codecs;
 @property(nonatomic,assign) double frameRate;
 @property(nonatomic,retain) NSArray *alternatives;
 @property(nonatomic,retain) TLPlaylist *videoList, *audioList;
 @end
 
+NSArray *TLClientOrder(NSArray *saved, BOOL live);
+BOOL TLIsLiveRecording(TLJSON *json, BOOL hint);
+int TLResolution(void);
+NSURL *TLTubeRepairURL(NSString *pattern, NSString *videoID, int height);
+enum { TLDirectMP4 = 1, TLMasterHLS = 2, TLMediaHLS = 3 };
+int TLRepairFormat(NSData *prefix);
+int TLStreamRejection(NSString *videoID, TLStream *stream);
+void TLRejectStream(NSString *videoID, TLStream *stream, int reason);
+NSString *TLLegacyMaster(TLStream *stream);
+int TLApplyVideoInfo(TLStream *stream, TLVideoInfo *info, int status);
 NSString *TLSystemName(NSString *version);
 NSURL *TLProgressive(TLJSON *json);
 NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic);

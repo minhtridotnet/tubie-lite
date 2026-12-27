@@ -4,6 +4,7 @@
 #import "HTTP.h"
 #import "Transport.h"
 #import "LogViewer.h"
+#import "Advanced.h"
 #include <sys/sysctl.h>
 #include <math.h>
 
@@ -386,7 +387,7 @@ static UIImage *tabImage(NSString *title) {
         }
         if (TLBackgroundSupported()) [rows addObject:@"Background Playback"];
         [rows addObjectsFromArray:[NSArray arrayWithObjects:@"Show Shorts in Search", @"Skip Interval", @"Force HLS (144p\u2013360p)",
-                                  @"Diagnostic Log", @"About", nil]];
+                                  @"Diagnostic Log", @"Advanced", @"About", nil]];
         [self setItems:rows];
     } else if (page == Interval) {
         self.tableView.rowHeight = 44;
@@ -782,6 +783,11 @@ static UITextField *searchFieldInView(UIView *view) {
     retry = offerLower;
     retried = offerLower;
     offerLower = NO;
+    if (prepared && prepared.requestedHeight != TLResolution()) {
+        retry = retried = NO;
+        [prepared release];
+        prepared = nil;
+    }
     if (retry || !prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
         playWhenReady = YES;
         [self resolve];
@@ -791,8 +797,8 @@ static UITextField *searchFieldInView(UIView *view) {
 - (void)resolve {
     if (playback) return;
     unavailable = NO;
-    playback = retry ? [[TLJob retry:input candidates:prepared.alternatives delegate:self] retain] :
-                       [[TLJob start:TLPlay input:input delegate:self] retain];
+    BOOL live = [[video objectForKey:@"duration"] isEqualToString:@"Live"];
+    playback = [[TLJob play:input live:live retry:retry candidates:retry ? prepared.alternatives : nil delegate:self] retain];
     [prepared release];
     prepared = nil;
     play.hidden = YES;
@@ -833,6 +839,9 @@ static UITextField *searchFieldInView(UIView *view) {
 
 - (void)playbackEnded:(TLPlaybackOutcome)outcome {
     BOOL error = outcome == TLPlaybackError;
+    if (error) TLRejectStream(input, prepared, TLBadVideo);
+    BOOL repair = [prepared.client isEqualToString:@"TubeRepair"];
+    BOOL hasRepair = !repair && [[defaults() stringForKey:@"TubeRepairURL"] length];
     if (outcome == TLPreloadExit) {
         NSArray *lower = retried ? nil : TLLowerVariants(prepared);
         offerLower = [lower count] > 0;
@@ -851,11 +860,14 @@ static UITextField *searchFieldInView(UIView *view) {
     [self updatePlayTitle];
     if (replay && loop && visible && ![app() backgrounded]) {
         [self performSelector:@selector(restartLoop) withObject:nil afterDelay:0];
-    } else if (outcome == TLPlaybackError && !retried && visible && ![app() backgrounded] &&
-               ([prepared.alternatives count] || (!retry && ![defaults() boolForKey:@"ForceHLS"]))) {
+    } else if (outcome == TLPlaybackError && visible && ![app() backgrounded] &&
+               ((!retried && ([prepared.alternatives count] || (!retry && !repair && ![defaults() boolForKey:@"ForceHLS"]))) ||
+                hasRepair)) {
+        if (retried || (retry && ![prepared.alternatives count])) prepared.alternatives = [NSArray array];
         retried = retry = YES;
         playWhenReady = YES;
-        TLImportantLog(@"player retrying with HLS");
+        TLImportantLog(@"player retrying with %@",
+                       prepared.alternatives && ![prepared.alternatives count] ? @"TubeRepair" : @"HLS");
         [self resolve];
     } else if (error) {
         unavailable = YES;
@@ -922,6 +934,10 @@ static UITextField *searchFieldInView(UIView *view) {
                 NSString *reason = failure ?
                     [NSString stringWithFormat:@"Unable to play this video (%s).", TLPairResult(failure)] :
                     @"No compatible video with sound is available. Please try again.";
+                if (failure == TLBadProfile)
+                    reason = @"This video uses an H.264 profile this device doesn\u2019t support.";
+                if (failure == TLQualityUnavailable)
+                    reason = [NSString stringWithFormat:@"%dp is unavailable for this video.", TLResolution()];
                 if (visible && ![app() backgrounded]) playbackAlert(reason);
                 playWhenReady = NO;
             }
@@ -1086,6 +1102,7 @@ static UITextField *searchFieldInView(UIView *view) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.accessoryView = mode;
         } else if (page == Settings && ([item isEqualToString:@"About"] || [item isEqualToString:@"Diagnostic Log"] ||
+                                          [item isEqualToString:@"Advanced"] ||
                                           [item isEqualToString:@"Skip Interval"])) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             if ([item isEqualToString:@"Skip Interval"])
@@ -1169,6 +1186,9 @@ static UITextField *searchFieldInView(UIView *view) {
     if (page == Interval) {
         [defaults() setInteger:[item intValue] forKey:@"SkipInterval"];
         [self.navigationController popViewControllerAnimated:YES];
+    } else if (page == Settings && [item isEqualToString:@"Advanced"]) {
+        TLAdvanced *advanced = [[[TLAdvanced alloc] init] autorelease];
+        [self.navigationController pushViewController:advanced animated:YES];
     } else if (page == Settings && [item isEqualToString:@"Diagnostic Log"]) {
         TLLogViewer *viewer = [[[TLLogViewer alloc] init] autorelease];
         [self.navigationController pushViewController:viewer animated:YES];

@@ -19,13 +19,16 @@ typedef enum {
     NSArray *candidates;
     NSString *continuation;
     NSSet *excludedIDs;
-    int playbackFailure;
+    int playbackFailure, quality;
+    BOOL liveHint;
+    NSString *repairTemplate;
 }
 @property(nonatomic,readonly) TLAction action;
 @property(nonatomic,readonly) NSString *input;
 @property(nonatomic,readonly) int playbackFailure;
 + (TLJob *)start:(TLAction)action input:(NSString *)input delegate:(id<TLJobDelegate>)delegate;
-+ (TLJob *)retry:(NSString *)input candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)delegate;
++ (TLJob *)play:(NSString *)input live:(BOOL)live retry:(BOOL)retry
+       candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)delegate;
 + (TLJob *)nextPage:(TLAction)action input:(NSString *)input continuation:(NSString *)token
           excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)delegate;
 - (void)cancel;

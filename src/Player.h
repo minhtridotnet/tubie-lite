@@ -20,7 +20,7 @@ BOOL TLBackgroundEnabled(void);
     NSTimeInterval position;
     TLProxy *proxy;
     TLStream *stream;
-    NSString *videoID, *lastStats;
+    NSString *videoID, *lastStats, *lastError;
     id<TLPlayerDelegate> delegate;
     UIView *controls, *home;
     UIButton *tap;

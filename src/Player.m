@@ -119,7 +119,7 @@ BOOL TLBackgroundEnabled(void) {
     slider.frame = CGRectMake(136, 0, MAX(0, width-180-labelWidth), 44);
     timeLabel.frame = CGRectMake(width-40-labelWidth, 0, labelWidth, 44);
     expand.frame = CGRectMake(width-40, 0, 40, 44);
-    stats.frame = CGRectMake(8, 8, width-16, 88);
+    stats.frame = CGRectMake(8, 8, width-16, 94);
 }
 
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target {
@@ -128,8 +128,13 @@ BOOL TLBackgroundEnabled(void) {
     ready = NO;
     [lastStats release];
     lastStats = nil;
+    if (![video isEqualToString:videoID]) {
+        [lastError release];
+        lastError = nil;
+    }
     delegate = target;
     stream = [source retain];
+    [videoID release];
     videoID = [video copy];
     proxy = [[TLProxy alloc] init];
     BOOL legacyPlayer = ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
@@ -230,14 +235,24 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)finished:(NSNotification *)note {
     if (note.object != movie || suspended) return;
-    NSNumber *reason = [[note userInfo] objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
+    NSDictionary *info = [note userInfo];
+    NSNumber *reason = [info objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
     NSError *failure = playbackError(note);
-    BOOL explicitError = failure || [[note userInfo] objectForKey:@"error"] != nil;
+    id rawError = [info objectForKey:@"error"];
+    BOOL explicitError = failure || rawError != nil;
     TLPlaybackOutcome outcome = TLFinishOutcome(reason ? [reason intValue] : -1, explicitError,
                                                 ready, [proxy sentMedia], [proxy failed]);
     if (inlinePlayer && outcome == TLPreloadExit)
         outcome = [proxy sentMedia] ? TLDismissed : TLPlaybackError;
-    TLLog(@"player finish notification keys=%@", [[note userInfo] allKeys]);
+    NSString *reported = @"No code reported";
+    if (failure) reported = [NSString stringWithFormat:@"%@ %ld", [failure domain], (long)[failure code]];
+    else if ([rawError isKindOfClass:[NSNumber class]]) reported = [rawError stringValue];
+    if (explicitError) {
+        [lastError release];
+        lastError = [reported copy];
+    }
+    TLLog(@"player finish notification=%@ keys=%@ reason=%@ error=%@", note.name,
+          [[info allKeys] componentsJoinedByString:@","], reason ?: @"missing", reported);
     // Older fullscreen players omit the reason. An unrequested final VOD segment
     // distinguishes an early exit from a natural end even after successful preload.
     if (!reason && outcome == TLCompleted && [proxy endedEarly]) outcome = TLDismissed;
@@ -245,9 +260,8 @@ static NSError *playbackError(NSNotification *note) {
     if (outcome == TLCompleted) status = @"completed";
     else if (outcome == TLDismissed) status = @"dismissed";
     else if (outcome == TLPreloadExit) status = @"preload-exit";
-    TLImportantLog(@"player finished reason=%d outcome=%@ domain=%@ code=%ld ready=%d elapsed=%ldms proxy=%@",
-          reason ? [reason intValue] : -1, status,
-          [failure domain] ?: @"none", (long)[failure code],
+    TLImportantLog(@"player finished reason=%d outcome=%@ error=%@ ready=%d elapsed=%ldms proxy=%@",
+          reason ? [reason intValue] : -1, status, reported,
           ready, TLMillisSince(started), [proxy statistics]);
     id<TLPlayerDelegate> target = delegate;
     [self stop];
@@ -387,7 +401,8 @@ static NSError *playbackError(NSNotification *note) {
 
 - (NSString *)statistics {
     if (!stream && !lastStats) return @"Start playback to see stream statistics.";
-    return lastStats ?: [NSString stringWithFormat:@"%@\n%@\n%@\n%@", videoID, stream.client, stream.format, [proxy statistics]];
+    return lastStats ?: [NSString stringWithFormat:@"%@\n%@\n%@\n%@\nLast error: %@", videoID, stream.client,
+                         stream.format, [proxy statistics], lastError ?: @"No code reported"];
 }
 
 - (void)showStats {
@@ -401,7 +416,7 @@ static NSError *playbackError(NSNotification *note) {
         stats = nil;
     } else {
         stats = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
-        stats.numberOfLines = 4;
+        stats.numberOfLines = 5;
         stats.font = [UIFont systemFontOfSize:12];
         stats.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
         stats.textColor = [UIColor whiteColor];
@@ -540,8 +555,6 @@ static NSError *playbackError(NSNotification *note) {
     proxy = nil;
     [stream release];
     stream = nil;
-    [videoID release];
-    videoID = nil;
     for (UIView *child in self.subviews) [child removeFromSuperview];
     controls = nil;
     tap = nil;
@@ -558,6 +571,8 @@ static NSError *playbackError(NSNotification *note) {
 - (void)dealloc {
     [self stop];
     [lastStats release];
+    [lastError release];
+    [videoID release];
     [super dealloc];
 }
 @end

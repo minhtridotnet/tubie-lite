@@ -22,9 +22,23 @@ static BOOL sendAll(int fd, const void *bytes, int size) {
     return YES;
 }
 
+static void logHeaders(NSData *response) {
+    if (!TLLogEnabled(NO)) return;
+    const unsigned char *bytes = [response bytes];
+    NSUInteger limit = MIN([response length], (NSUInteger)512);
+    for (NSUInteger i = 0; i+4 <= limit; i++) {
+        if (memcmp(bytes+i, "\r\n\r\n", 4)) continue;
+        NSString *headers = [[[NSString alloc] initWithBytes:bytes length:i encoding:NSASCIIStringEncoding] autorelease];
+        TLLog(@"proxy sent %@", [headers stringByReplacingOccurrencesOfString:@"\r\n" withString:@" | "]);
+        return;
+    }
+}
+
 static BOOL sendText(int fd, NSString *text) {
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
-    return sendAll(fd, [data bytes], (int)[data length]);
+    BOOL sent = sendAll(fd, [data bytes], (int)[data length]);
+    if (sent) logHeaders(data);
+    return sent;
 }
 
 @implementation TLProxy
@@ -77,7 +91,8 @@ static BOOL sendText(int fd, NSString *text) {
     finitePair = pairLock && videoList.ended;
     refreshed = [NSDate timeIntervalSinceReferenceDate];
     [NSThread detachNewThreadSelector:@selector(acceptRequests) toTarget:self withObject:nil];
-    NSString *file = stream.variant ? (stream.audio && !pairLock ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
+    BOOL master = bufferSegments || (stream.audio && !pairLock);
+    NSString *file = stream.variant ? (master ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
     TLLog(@"proxy listening port=%u type=%@", ntohs(address.sin_port), file);
     return [NSURL URLWithString:[prefix stringByAppendingString:file]];
 }
@@ -343,7 +358,9 @@ static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination,
     NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
     if ([key hasSuffix:@".m3u8"] && stream.variant) {
         NSData *body = nil;
-        if ([key isEqualToString:@"master.m3u8"] && stream.audio && !pairLock) {
+        if ([key isEqualToString:@"master.m3u8"] && bufferSegments) {
+            body = [TLLegacyMaster(stream) dataUsingEncoding:NSUTF8StringEncoding];
+        } else if ([key isEqualToString:@"master.m3u8"] && stream.audio && !pairLock) {
             NSString *text = [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@audio.m3u8\"\n%@\n%@video.m3u8\n", prefix, stream.variant, prefix];
             body = [text dataUsingEncoding:NSUTF8StringEncoding];
         } else if ([key isEqualToString:@"video.m3u8"]) body = [self playlistBody:NO];
@@ -357,7 +374,7 @@ static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination,
             TLLog(@"proxy %@ response=%d total=%lu", kind, range ? 206 : 200, (unsigned long)[body length]);
         }
         NSData *response = TLPlaylistResponse(body, range, head);
-        sendAll(fd, [response bytes], (int)[response length]);
+        if (sendAll(fd, [response bytes], (int)[response length])) logHeaders(response);
         return;
     }
     NSURL *url = nil;

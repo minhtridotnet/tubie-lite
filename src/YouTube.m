@@ -117,7 +117,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 
 @interface TLJob ()
 + (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants
-    continuation:(NSString *)token excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target;
+    continuation:(NSString *)token excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target live:(BOOL)live;
 - (id)load;
 - (TLStream *)resolve;
 @end
@@ -126,20 +126,22 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 @synthesize action, input, playbackFailure;
 
 + (TLJob *)start:(TLAction)kind input:(NSString *)value delegate:(id<TLJobDelegate>)target {
-    return [self start:kind input:value candidates:nil continuation:nil excluding:nil delegate:target];
+    return [self start:kind input:value candidates:nil continuation:nil excluding:nil delegate:target live:NO];
 }
 
-+ (TLJob *)retry:(NSString *)value candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target {
-    return [self start:TLRetryHLS input:value candidates:variants continuation:nil excluding:nil delegate:target];
++ (TLJob *)play:(NSString *)value live:(BOOL)live retry:(BOOL)retry
+       candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)target {
+    return [self start:retry ? TLRetryHLS : TLPlay input:value candidates:variants
+          continuation:nil excluding:nil delegate:target live:live];
 }
 
 + (TLJob *)nextPage:(TLAction)kind input:(NSString *)value continuation:(NSString *)token
           excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target {
-    return [self start:kind input:value candidates:nil continuation:token excluding:excluded delegate:target];
+    return [self start:kind input:value candidates:nil continuation:token excluding:excluded delegate:target live:NO];
 }
 
 + (TLJob *)start:(TLAction)kind input:(NSString *)value candidates:(NSArray *)variants
-    continuation:(NSString *)token excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target {
+    continuation:(NSString *)token excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)target live:(BOOL)live {
     TLJob *job = [[[self alloc] init] autorelease];
     job->continuation = [token copy];
     job->excludedIDs = [excluded copy];
@@ -148,11 +150,16 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     job->input = [value copy];
     job->delegate = [target retain];
     job->queued = [NSDate timeIntervalSinceReferenceDate];
-    job->forceHLS = kind == TLRetryHLS || [[NSUserDefaults standardUserDefaults] boolForKey:@"ForceHLS"];
+    job->forceHLS = [[NSUserDefaults standardUserDefaults] boolForKey:@"ForceHLS"];
+    if (kind == TLPlay || kind == TLRetryHLS) {
+        job->liveHint = live;
+        job->quality = TLResolution();
+        job->repairTemplate = [[[NSUserDefaults standardUserDefaults] stringForKey:@"TubeRepairURL"] copy];
+    }
     job->showShorts = [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowShortsInSearch"];
     NSString *system = [UIDevice currentDevice].systemVersion;
     job->legacy = [system intValue] < 5;
-    job->preferBaseline = [system intValue] == 3 && ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
+    job->preferBaseline = __ARM_ARCH == 6 && [system intValue] < 4;
     [NSThread detachNewThreadSelector:@selector(run) toTarget:job withObject:nil];
     return job;
 }
@@ -162,6 +169,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     [delegate release];
     [result release];
     [candidates release];
+    [repairTemplate release];
     [continuation release];
     [excludedIDs release];
     [super dealloc];
@@ -330,14 +338,33 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     return [self resolve];
 }
 
+- (void)recordFailure:(int)status stream:(TLStream *)stream {
+    if (status == TLBadProfile) TLRejectStream(input, stream, status);
+    if (status == TLQualityUnavailable && !quality) status = TLBadPlaylist;
+    if (!playbackFailure || playbackFailure == TLBadPlaylist || playbackFailure == TLQualityUnavailable ||
+        status == TLBadProfile || (playbackFailure != TLBadProfile && (status == TLMP4 || status == TLEncrypted)))
+        playbackFailure = status;
+}
+
+- (BOOL)skipStream:(TLStream *)stream {
+    int reason = TLStreamRejection(input, stream);
+    if (!reason) return NO;
+    TLLog(@"skipping failed client=%@ format=%@ reason=%s", stream.client, stream.format, TLPairResult(reason));
+    [self recordFailure:reason stream:stream];
+    return YES;
+}
+
 - (TLStream *)selectVariant:(NSArray *)variants {
     NSUInteger index = 0;
     for (TLStream *variant in variants) {
         index++;
         if ([self cancelled]) return nil;
+        if (quality && variant.height && variant.height != quality) continue;
+        if ([self skipStream:variant]) continue;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         BOOL paired = variant.legacy && variant.audio;
         variant.backgroundAudio = variant.audio && TLBackgroundSupported();
+        variant.requestedHeight = quality;
         int status = TLLoadPlaylists(variant, self);
         if ([self cancelled]) {
             [pool drain];
@@ -351,8 +378,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
                            paired ? @"local pair" : variant.audio ? @"separate" : @"combined");
         } else {
             TLImportantLog(@"HLS rejected client=%@ format=%@ reason=%s", variant.client, variant.format, TLPairResult(status));
-            if (!playbackFailure || playbackFailure == TLBadPlaylist || status == TLMP4 || status == TLEncrypted)
-                playbackFailure = status;
+            [self recordFailure:status stream:variant];
         }
         [pool drain];
         if (status > 0) return variant;
@@ -360,104 +386,149 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     return nil;
 }
 
+- (NSArray *)variantsFor:(TLStream *)source {
+    NSURL *base = nil;
+    NSString *master = playlist(source.url, source.agent, &base);
+    NSArray *variants = TLVariants(master, base, legacy);
+    if (![variants count]) {
+        int reason = master ? TLPlaylistFailure(master) : TLVideoHTTP;
+        [self recordFailure:reason stream:source];
+        TLImportantLog(@"HLS client=%@ rejected master reason=%s", source.client, TLPairResult(reason));
+    }
+    TLImportantLog(@"HLS client=%@ legacy=%d compatible variants=%lu", source.client, legacy, (unsigned long)[variants count]);
+    NSMutableArray *matches = [NSMutableArray array];
+    for (TLStream *variant in variants) {
+        if (quality && variant.height != quality) continue;
+        variant.agent = source.agent;
+        variant.client = source.client;
+        variant.duration = source.duration;
+        variant.expires = source.expires;
+        variant.inspect = source.inspect;
+        variant.strictProfile = source.strictProfile;
+        variant.requestedHeight = quality;
+        [matches addObject:variant];
+    }
+    return matches;
+}
+
+- (TLStream *)repair {
+    NSURL *url = TLTubeRepairURL(repairTemplate, input, quality);
+    if (!url || [self cancelled]) return nil;
+    TLStream *source = [[[TLStream alloc] init] autorelease];
+    source.client = @"TubeRepair";
+    source.url = url;
+    source.agent = @"TubieLite/0.1.0";
+    source.legacy = legacy;
+    source.strictProfile = preferBaseline;
+    source.inspect = YES;
+    source.requestedHeight = quality;
+    source.expires = [NSDate timeIntervalSinceReferenceDate] + 300;
+    source.rendition = [NSString stringWithFormat:@"MP4 direct %d", quality];
+    TLImportantLog(@"TubeRepair fallback video=%@ quality=%d", input, quality);
+    int status = TLProbeDirect(source, self, YES, !forceHLS);
+    if ([self cancelled]) return nil;
+    if (status == TLMediaHLS) {
+        // Let the streaming playlist reader handle long VOD lists. The first TS supplies the dimensions.
+        source.variant = @"#EXT-X-STREAM-INF:BANDWIDTH=500000";
+        source.rendition = [NSString stringWithFormat:@"HLS direct %d", quality];
+        source.needsTrackProbe = YES;
+        return [self selectVariant:[NSArray arrayWithObject:source]];
+    }
+    if (status == TLMasterHLS) {
+        NSArray *variants = [self variantsFor:source];
+        return [self selectVariant:preferBaseline ? TLPreferBaseline(variants) : variants];
+    }
+    if (status == TLDirectMP4 && !forceHLS && ![self skipStream:source]) return source;
+    if (status < 0) [self recordFailure:status stream:source];
+    TLImportantLog(@"TubeRepair rejected result=%s", status < 0 ? TLPairResult(status) : "excluded MP4");
+    return nil;
+}
+
 - (TLStream *)resolve {
-    if (candidates) return [self selectVariant:candidates];
-    TLImportantLog(@"resolve video=%@ forceHLS=%d legacy=%d", input, forceHLS, legacy);
-    NSMutableArray *fallbacks = [NSMutableArray array];
-    NSString *duration = nil;
+    TLImportantLog(@"resolve video=%@ forceHLS=%d legacy=%d live=%d quality=%d", input, forceHLS, legacy, liveHint, quality);
+    if (quality) playbackFailure = TLQualityUnavailable;
+    if (candidates) {
+        TLStream *selected = [self selectVariant:candidates];
+        TLStream *last = [candidates lastObject];
+        if (selected || [last.client isEqualToString:@"TubeRepair"]) return selected;
+        return [self repair];
+    }
     NSString *params = [NSString stringWithFormat:@"\"videoId\":%@,\"contentCheckOk\":true,\"racyCheckOk\":true", quote(input)];
-    NSArray *clients = [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", nil];
-    if (legacy) clients = [clients arrayByAddingObjectsFromArray:[NSArray arrayWithObjects:@"IOS", @"ANDROID", nil]];
-    for (NSString *client in clients) {
-        if ([self cancelled]) {
-            [duration release];
-            return nil;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSArray *uploads = TLClientOrder([defaults arrayForKey:@"UploadClients"], NO);
+    NSArray *live = TLClientOrder([defaults arrayForKey:@"LiveClients"], YES);
+    NSArray *order = liveHint ? live : uploads;
+    NSMutableSet *visited = [NSMutableSet set];
+    NSMutableDictionary *sources = [NSMutableDictionary dictionary];
+    BOOL confirmedLive = NO;
+    while ([visited count] < [order count] && ![self cancelled]) {
+        NSString *client = nil;
+        for (NSString *name in order) {
+            if (![visited containsObject:name]) {
+                client = name;
+                break;
+            }
         }
+        if (!client) break;
+        [visited addObject:client];
         NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
         NSString *agent = nil;
         TLJSON *json = call(@"player", params, client, &agent);
         int streaming = [json field:@"streamingData" in:1];
         int details = [json field:@"videoDetails" in:1];
-        if (!duration) {
-            NSString *value = [field(json, details, @"isLive") boolValue] ? @"Live" :
-                               TLDuration(field(json, details, @"lengthSeconds"));
-            if (value) duration = [value copy];
-        }
+        if (TLIsLiveRecording(json, NO)) confirmedLive = YES;
+        BOOL recording = confirmedLive || TLIsLiveRecording(json, order == live);
+        order = recording ? live : uploads;
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
         NSString *diagnostic = json ? @"skipped" : @"unavailable";
-        NSArray *urls = forceHLS || !json ? nil : TLProgressiveForDevice(json, &diagnostic, preferBaseline);
-        TLImportantLog(@"player client=%@ status=%@ itag18=%@ hls=%d", client, status ?: @"missing", diagnostic, [hls length] > 0);
-        NSURL *mp4 = nil;
-        for (NSURL *url in urls) {
-            if ([self cancelled]) break;
-            NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent", @"bytes=0-1023", @"Range", nil];
-            TLHTTP *http = [TLHTTP open:url method:@"GET" headers:fields body:nil];
-            unsigned char bytes[1024];
-            int used = 0;
-            BOOL readFailed = NO;
-            while (used < (int)sizeof(bytes) && (http.status == 200 || http.status == 206) && ![self cancelled]) {
-                int n = [http read:bytes+used length:(int)sizeof(bytes)-used];
-                if (n < 0) readFailed = YES;
-                if (n <= 0) break;
-                used += n;
-            }
-            NSString *failure = readFailed ? @"read failed" :
-                TLMP4ProbeFailure(http.status, [http.headers objectForKey:@"content-range"],
-                                  [NSData dataWithBytes:bytes length:used]);
-            TLImportantLog(@"itag18 client=%@ HTTP=%d bytes=%d result=%@", client, http.status, used, failure ?: @"MP4");
-            if (!failure) {
-                mp4 = url;
-                break;
-            }
-        }
+        BOOL allowMP4 = !forceHLS && action != TLRetryHLS && (!quality || quality == 360);
+        NSArray *urls = allowMP4 && json ? TLProgressiveForDevice(json, &diagnostic, preferBaseline) : nil;
+        TLImportantLog(@"player client=%@ status=%@ itag18=%@ hls=%d live=%d", client, status ?: @"missing",
+                       diagnostic, [hls length] > 0, order == live);
         TLStream *stream = [[TLStream alloc] init];
         stream.agent = agent;
         stream.client = client;
-        stream.duration = duration;
+        stream.duration = [field(json, details, @"isLive") boolValue] ? @"Live" :
+                          TLDuration(field(json, details, @"lengthSeconds"));
+        stream.strictProfile = preferBaseline;
+        stream.inspect = preferBaseline || quality != 0;
+        stream.requestedHeight = quality;
         double ttl = [field(json, streaming, @"expiresInSeconds") doubleValue];
         stream.expires = [NSDate timeIntervalSinceReferenceDate] + (ttl > 0 ? ttl : 300);
-        if (mp4) {
-            stream.url = mp4;
-            stream.height = 360;
-            stream.format = @"MP4 360p (itag 18)";
-            [page drain];
-            [duration release];
-            return [stream autorelease];
+        stream.height = 360;
+        stream.format = @"MP4 360p (itag 18)";
+        NSUInteger index = 0;
+        for (NSURL *url in urls) {
+            stream.rendition = [NSString stringWithFormat:@"MP4 itag 18, track %lu", (unsigned long)index++];
+            if ([self cancelled]) break;
+            if ([self skipStream:stream]) continue;
+            stream.url = url;
+            int result = TLProbeDirect(stream, self, NO, YES);
+            TLImportantLog(@"itag18 client=%@ result=%s", client, result > 0 ? "MP4" : TLPairResult(result));
+            if (result > 0) {
+                [page drain];
+                return [stream autorelease];
+            }
+            [self recordFailure:result stream:stream];
         }
         if ([hls hasPrefix:@"https://"]) {
             stream.url = [NSURL URLWithString:hls];
-            if (stream.url) [fallbacks addObject:stream];
+            if (stream.url) [sources setObject:stream forKey:client];
         }
         [stream release];
         [page drain];
     }
-    [duration release];
-    NSMutableArray *combined = [NSMutableArray array], *paired = [NSMutableArray array];
-    for (TLStream *source in fallbacks) {
+    NSMutableArray *variants = [NSMutableArray array];
+    for (NSString *client in order) {
         if ([self cancelled]) return nil;
+        TLStream *source = [sources objectForKey:client];
+        if (!source) continue;
         NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
-        NSURL *base = nil;
-        NSString *master = playlist(source.url, source.agent, &base);
-        NSArray *variants = TLVariants(master, base, legacy);
-        if (![variants count] && !playbackFailure) {
-            int reason = master ? TLPlaylistFailure(master) : TLVideoHTTP;
-            if (reason != TLBadPlaylist) {
-                playbackFailure = reason;
-                TLImportantLog(@"HLS client=%@ rejected master reason=%s", source.client, TLPairResult(reason));
-            }
-        }
-        TLImportantLog(@"HLS client=%@ legacy=%d compatible variants=%lu", source.client, legacy, (unsigned long)[variants count]);
-        for (TLStream *variant in variants) {
-            variant.agent = source.agent;
-            variant.client = source.client;
-            variant.duration = source.duration;
-            variant.expires = source.expires;
-            [(legacy && variant.audio ? paired : combined) addObject:variant];
-        }
+        [variants addObjectsFromArray:[self variantsFor:source]];
         [page drain];
     }
-    [combined addObjectsFromArray:paired];
-    return [self selectVariant:preferBaseline ? TLPreferBaseline(combined) : combined];
+    TLStream *selected = [self selectVariant:preferBaseline ? TLPreferBaseline(variants) : variants];
+    return selected ?: [self repair];
 }
 @end

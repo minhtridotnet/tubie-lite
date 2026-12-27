@@ -1,0 +1,181 @@
+#import "Advanced.h"
+#import "Media.h"
+
+@protocol TLAdvancedPanel
+- (void)showPanel:(UIViewController *)panel;
+- (void)hidePanel:(UIViewController *)panel;
+@end
+
+enum { Overview, Uploads, Live, Quality, Repair, SkipFailures };
+static const int heights[] = {0, 144, 240, 360};
+
+static NSString *label(int height) {
+    return height ? [NSString stringWithFormat:@"%dp", height] : @"Auto";
+}
+
+static NSString *clientKey(NSInteger panel) {
+    return panel == Live ? @"LiveClients" : @"UploadClients";
+}
+
+static NSArray *clientList(NSInteger panel) {
+    return TLClientOrder([[NSUserDefaults standardUserDefaults] arrayForKey:clientKey(panel)], panel == Live);
+}
+
+@implementation TLAdvanced
+- (id)init {
+    return [super initWithStyle:UITableViewStyleGrouped];
+}
+
+- (void)dealloc {
+    [clients release];
+    [address release];
+    [super dealloc];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    if (!panel) self.title = @"Advanced";
+    if (panel == Uploads || panel == Live) {
+        [clients release];
+        clients = [clientList(panel) mutableCopy];
+        [self.tableView setEditing:YES animated:NO];
+    } else if (panel == Repair) {
+        [address release];
+        address = [[UITextField alloc] initWithFrame:CGRectMake(10, 6, 260, 32)];
+        address.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        address.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+        address.placeholder = @"https://example.org/play/{id}";
+        address.text = [[NSUserDefaults standardUserDefaults] stringForKey:@"TubeRepairURL"];
+        address.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        address.autocorrectionType = UITextAutocorrectionTypeNo;
+        address.keyboardType = UIKeyboardTypeURL;
+        address.clearButtonMode = UITextFieldViewModeWhileEditing;
+        address.returnKeyType = UIReturnKeyDone;
+        address.delegate = self;
+        self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithBarButtonSystemItem:
+            UIBarButtonSystemItemSave target:self action:@selector(saveAddress)] autorelease];
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [(id<TLAdvancedPanel>)[[UIApplication sharedApplication] delegate] showPanel:self];
+    [self.tableView reloadData];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [address resignFirstResponder];
+    [super viewWillDisappear:animated];
+    [(id<TLAdvancedPanel>)[[UIApplication sharedApplication] delegate] hidePanel:self];
+}
+
+- (void)saveAddress {
+    NSString *value = [address.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([value length] && !TLTubeRepairURL(value, @"abcdefghijk", TLResolution())) {
+        UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:@"Invalid TubeRepair URL"
+            message:@"Use an HTTPS playback URL with {id} and optionally {height}."
+            delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
+        [alert show];
+        return;
+    }
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    if ([value length]) [settings setObject:value forKey:@"TubeRepairURL"];
+    else [settings removeObjectForKey:@"TubeRepairURL"];
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+    [self saveAddress];
+    return YES;
+}
+
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    if (clients) return [clients count];
+    if (panel == Quality) return 4;
+    return panel == Repair ? 1 : 5;
+}
+
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    if (clients) return @"Drag to change the order. The first client has priority.";
+    if (panel == Quality) return @"A fixed resolution requires an exact match.";
+    if (panel == Repair) return @"Used last. Enter an HTTPS URL that returns MP4 or HLS. Use {id} for the video ID and optionally {height} for the resolution or auto. Clear the field and save to disable.";
+    return @"Skip failed streams remembers the video, client and rendition until the next launch.";
+}
+
+- (void)changeSkip:(UISwitch *)sender {
+    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:@"SkipFailedStreams"];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                                  reuseIdentifier:nil] autorelease];
+    cell.textLabel.font = [UIFont boldSystemFontOfSize:17];
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:14];
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    if (clients) {
+        cell.textLabel.text = [clients objectAtIndex:path.row];
+        cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
+        cell.showsReorderControl = YES;
+    } else if (panel == Quality) {
+        cell.textLabel.text = label(heights[path.row]);
+        if (heights[path.row] == TLResolution()) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+    } else if (panel == Repair) {
+        address.frame = CGRectMake(10, 6, cell.contentView.bounds.size.width-20, 32);
+        [cell.contentView addSubview:address];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        NSInteger row = path.row + 1;
+        NSArray *titles = [NSArray arrayWithObjects:@"Normal videos", @"Live streams", @"Resolution",
+                           @"TubeRepair URL", @"Skip failed streams", nil];
+        cell.textLabel.text = [titles objectAtIndex:path.row];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if (row == Uploads || row == Live) cell.detailTextLabel.text = [clientList(row) objectAtIndex:0];
+        if (row == Quality) cell.detailTextLabel.text = label(TLResolution());
+        if (row == Repair) cell.detailTextLabel.text = [[settings stringForKey:@"TubeRepairURL"] length] ? @"Set" : @"Off";
+        if (row == SkipFailures) {
+            UISwitch *toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
+            toggle.on = [settings boolForKey:@"SkipFailedStreams"];
+            [toggle addTarget:self action:@selector(changeSkip:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        }
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (panel == Quality) {
+        [[NSUserDefaults standardUserDefaults] setInteger:heights[path.row] forKey:@"Resolution"];
+        [self.navigationController popViewControllerAnimated:YES];
+    } else if (panel == Overview && path.row + 1 != SkipFailures) {
+        TLAdvanced *next = [[[TLAdvanced alloc] init] autorelease];
+        next->panel = path.row + 1;
+        next.title = [table cellForRowAtIndexPath:path].textLabel.text;
+        [self.navigationController pushViewController:next animated:YES];
+    }
+}
+
+- (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)path {
+    return clients != nil;
+}
+
+- (BOOL)tableView:(UITableView *)table canMoveRowAtIndexPath:(NSIndexPath *)path {
+    return clients != nil;
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)table editingStyleForRowAtIndexPath:(NSIndexPath *)path {
+    return UITableViewCellEditingStyleNone;
+}
+
+- (BOOL)tableView:(UITableView *)table shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)path {
+    return NO;
+}
+
+- (void)tableView:(UITableView *)table moveRowAtIndexPath:(NSIndexPath *)source toIndexPath:(NSIndexPath *)destination {
+    NSString *name = [clients objectAtIndex:source.row];
+    [clients removeObjectAtIndex:source.row];
+    [clients insertObject:name atIndex:destination.row];
+    [[NSUserDefaults standardUserDefaults] setObject:clients forKey:clientKey(panel)];
+}
+@end

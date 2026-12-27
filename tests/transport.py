@@ -144,6 +144,115 @@ def video_without_clock(video, first, use_dts=False, delay=0):
     return bytes(result)
 
 
+class VideoInfo(c.Structure):
+    _fields_ = [(key, c.c_int) for key in (
+        "legacy", "profile", "flags", "level", "width", "height", "cabac", "weighted_pred",
+        "weighted_bipred", "groups", "interlaced", "sps_id", "has_pps"
+    )]
+
+
+def check_profiles(transport, video, directory):
+    read = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int)
+    read_at = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_int64, c.c_void_p, c.c_int)
+    transport.TLProbeVideoProfile.argtypes = [
+        read, c.c_void_p, c.POINTER(c.c_int64), c.c_int, c.c_void_p, c.c_void_p, c.POINTER(VideoInfo)
+    ]
+    transport.TLInspectMP4.argtypes = [read_at, c.c_void_p, c.POINTER(VideoInfo)]
+
+    def probe(data, expected, legacy=1):
+        source = io.BytesIO(data)
+
+        @read
+        def receive(_, target, length):
+            part = source.read(min(length, 19))
+            c.memmove(target, part, len(part))
+            return len(part)
+
+        info = VideoInfo(legacy=legacy)
+        time = c.c_int64()
+        status = transport.TLProbeVideoProfile(receive, None, c.byref(time), 0, None, None, c.byref(info))
+        assert status == expected, (status, expected, bytes(info))
+        return info
+
+    assert probe(video, 1).height == 180
+    assert probe(split_tables(video, True), 1).width == 320
+    # Construct a small first access unit with Main Level 3.1 and a 320x180 cropped picture.
+    tables = video[:next(i for i in range(0, len(video), 188) if video[i+1:i+3] == b"\x41\x00")]
+    sps = bytes.fromhex("674d401f8c68141979f0101e1108d4")
+    pps = bytes.fromhex("68ce3c80")
+    start = b"\0\0\1"
+    pes = start + b"\xe0\0\0\x80\x80\x05" + stamp(126000, 2)
+    first = pes + start + sps + start + pps + start + b"\x65\x80"
+
+    def packet(data, initial):
+        size = 183-len(data)
+        return bytes([0x47, 0x41 if initial else 1, 0, 0x30 if initial else 0x31,
+                      size, 0]) + b"\xff"*(size-1) + data
+
+    def stream(data, split):
+        return tables + packet(data[:split], True) + packet(data[split:], False)
+
+    for split in range(len(pes)+1, len(first)):
+        info = probe(stream(first, split), 1)
+        assert (info.profile, info.level, info.width, info.height) == (77, 31, 320, 180)
+        assert info.has_pps and not info.cabac and not info.weighted_bipred
+    for altered, key, value in [(b"\x68\xce\x7c\x80", "weighted_bipred", 1),
+                                (b"\x68\xce\xbc\x80", "weighted_bipred", 2),
+                                (b"\x68\xcf\x3c\x80", "weighted_pred", 1),
+                                (b"\x68\xee\x3c\x80", "cabac", 1)]:
+        data = stream(first.replace(pps, altered), first.index(pps)+2)
+        assert getattr(probe(data, -12), key) == value
+        assert getattr(probe(data, 1, legacy=0), key) == value
+    assert probe(stream(first.replace(b"\x4d\x40", b"\x42\x00"), len(pes)+3), 1).profile == 66
+    probe(stream(first.replace(pps, b"\x68\xce"), len(pes)+1), -21)
+    probe(stream(first.replace(pps, b""), len(pes)+1), -21)
+
+    def mp4(data, expected):
+        offsets = []
+
+        @read_at
+        def receive(_, offset, target, length):
+            if offset < 0 or offset+length > len(data):
+                return 0
+            offsets.append(offset)
+            c.memmove(target, data[offset:offset+length], length)
+            return 1
+
+        info = VideoInfo(legacy=1)
+        status = transport.TLInspectMP4(receive, None, c.byref(info))
+        assert status == expected, (status, expected, offsets)
+        return info, offsets
+
+    for flags in ("faststart", "use_metadata_tags", "frag_keyframe+empty_moov"):
+        path = directory / "profile.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(directory / "video.ts"),
+                        "-i", str(directory / "audio.ts"), "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", flags,
+                        str(path)], check=True)
+        data = path.read_bytes()
+        if flags.startswith("frag"):
+            mp4(data, -5)
+            continue
+        info, offsets = mp4(data, 1)
+        assert (info.width, info.height) == (320, 180)
+        assert data.index(b"moov")-4 in offsets
+        if flags == "faststart":
+            assert data.index(b"moov") < data.index(b"mdat")
+        else:
+            assert data.index(b"moov") > data.index(b"mdat")
+        mp4(data.replace(b"mp4a", b"enca"), -11)
+        mp4(data.replace(b"esds", b"free"), -11)
+        mp4(data[:data.index(b"avcC")+8], -21)
+        mp4(data.replace(b"avcC", b"free"), -21)
+        mp4(data[:8], -23)
+        mp4(b"\xff"*16, -23)
+        avcc = data.index(b"avcC")+4
+        pos = avcc + 8 + int.from_bytes(data[avcc+6:avcc+8], "big")
+        assert data[pos] == 1 and data[pos+3] & 31 == 8
+        altered = bytearray(data)
+        altered[pos+4:pos+6] = b"\xce\x7c"
+        assert mp4(altered, -12)[0].weighted_bipred == 1
+
+
 class Continuity(c.Structure):
     _fields_ = [
         ("valid", c.c_int), ("video_counter", c.c_int), ("audio_counter", c.c_int),
@@ -171,6 +280,7 @@ def run(library, directory):
     video, audio, frames = generate(directory)
     callback = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int)
     transport = c.CDLL(library)
+    check_profiles(transport, video, directory)
     combine = transport.TLCombine
     combine.argtypes = [callback, c.c_void_p, c.c_void_p, callback, c.c_void_p]
     combine.restype = c.c_int

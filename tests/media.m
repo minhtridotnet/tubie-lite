@@ -172,10 +172,17 @@ static void checkLog(void) {
     TLWriteLogEntry(path, @"https://example.org/media?sig=private");
     TLWriteLogEntry(path, @"visitorData=private");
     TLWriteLogEntry(path, @"proxy token=private");
+    TLWriteLogEntry(path, @"TubeRepair https://example.org/media/private");
+    TLWriteLogEntry(path, @"proxy sent HTTP/1.1 206 Partial Content | Content-Length: 120");
+    TLWriteLogEntry(path, @"proxy sent Set-Cookie: private");
+    TLWriteLogEntry(path, @"player error=private\nother");
+    TLWriteLogEntry(path, @"H264 profile_idc=77 weighted_bipred_idc=1");
     NSString *log = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     assert([log rangeOfString:@"request elapsed=32ms"].location != NSNotFound);
     assert([log rangeOfString:@"private"].location == NSNotFound);
-    assert([[log componentsSeparatedByString:@"[redacted]"] count] == 4);
+    assert([[log componentsSeparatedByString:@"[redacted]"] count] == 7);
+    assert([log rangeOfString:@"Content-Length: 120"].location != NSNotFound);
+    assert([log rangeOfString:@"weighted_bipred_idc=1"].location != NSNotFound);
     assert([[NSMutableData dataWithLength:256*1024] writeToFile:path atomically:YES]);
     TLWriteLogEntry(path, @"rotated");
     assert([[NSData dataWithContentsOfFile:backup] length] == 256*1024);
@@ -259,9 +266,76 @@ static void checkPages(void) {
     assert(!TLContinuationRoot(parse(@"{\"error\":{}}")));
 }
 
+static void checkAdvanced(void) {
+    NSArray *uploads = TLClientOrder(nil, NO), *live = TLClientOrder(nil, YES);
+    assert([uploads count] == 5 && [live count] == 5);
+    assert([[uploads objectAtIndex:0] isEqualToString:@"VISIONOS"]);
+    assert([[live objectAtIndex:0] isEqualToString:@"ANDROID"]);
+    NSArray *saved = [NSArray arrayWithObjects:@"IOS", @"IOS", @"unknown", @"VISIONOS", nil];
+    NSArray *custom = TLClientOrder(saved, YES);
+    assert([custom count] == 5 && [[custom objectAtIndex:0] isEqualToString:@"IOS"]);
+    assert([[custom objectAtIndex:1] isEqualToString:@"VISIONOS"]);
+    assert(TLIsLiveRecording(nil, YES) && !TLIsLiveRecording(nil, NO));
+    assert(TLIsLiveRecording(parse(@"{\"videoDetails\":{\"isLive\":true}}"), NO));
+    assert(TLIsLiveRecording(parse(@"{\"videoDetails\":{\"isLive\":false,\"isLiveContent\":true}}"), NO));
+    assert(TLIsLiveRecording(parse(@"{\"microformat\":{\"playerMicroformatRenderer\":{\"liveBroadcastDetails\":{}}}}"), NO));
+    assert(!TLIsLiveRecording(parse(@"{\"videoDetails\":{\"isLiveContent\":false}}"), YES));
+
+    NSString *video = @"abcdefghijk";
+    NSString *pattern = @"https://example.org/{id}?quality={height}";
+    assert([[TLTubeRepairURL(pattern, video, 240) absoluteString] isEqualToString:
+            @"https://example.org/abcdefghijk?quality=240"]);
+    assert([[TLTubeRepairURL(pattern, video, 0) query] isEqualToString:@"quality=auto"]);
+    for (NSString *invalid in [NSArray arrayWithObjects:@"", @"http://example.org/{id}", @"https://example.org/",
+            @"https://u:p@example.org/{id}", @"https://example.org/{id}/{unknown}", @"https://example.org/{id}#frag", nil])
+        assert(!TLTubeRepairURL(invalid, video, 0));
+    assert(!TLTubeRepairURL(pattern, @"bad ID", 0));
+    assert(TLRepairFormat([@"#EXTM3U\n#EXTINF:4.0," dataUsingEncoding:NSUTF8StringEncoding]) == TLMediaHLS);
+    assert(TLRepairFormat([@"#EXTM3U\n#EXT-X-STREAM-INF:" dataUsingEncoding:NSUTF8StringEncoding]) == TLMasterHLS);
+    assert(TLRepairFormat([NSData dataWithBytes:"\0\0\0\x18""ftypisom" length:12]) == TLDirectMP4);
+    assert(!TLRepairFormat([@"<!DOCTYPE html>" dataUsingEncoding:NSUTF8StringEncoding]));
+
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    [settings removeObjectForKey:@"Resolution"];
+    assert(!TLResolution());
+    [settings setInteger:720 forKey:@"Resolution"];
+    assert(!TLResolution());
+    [settings setInteger:144 forKey:@"Resolution"];
+    assert(TLResolution() == 144);
+    [settings removeObjectForKey:@"Resolution"];
+    TLStream *stream = [[[TLStream alloc] init] autorelease];
+    stream.client = @"VISIONOS";
+    stream.rendition = @"360p";
+    stream.requestedHeight = 240;
+    TLVideoInfo info = {.profile=77, .level=31, .width=640, .height=360};
+    assert(TLApplyVideoInfo(stream, &info, 1) == TLQualityUnavailable);
+    info.width = 426;
+    info.height = 240;
+    assert(TLApplyVideoInfo(stream, &info, 1) == 1 && stream.height == 240);
+    assert(![TLLowerVariants(stream) count]);
+    stream.bandwidth = 450000;
+    assert([TLLegacyMaster(stream) isEqualToString:@"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=450000\nvideo.m3u8\n"]);
+    [settings removeObjectForKey:@"SkipFailedStreams"];
+    TLRejectStream(video, stream, TLBadProfile);
+    [settings setBool:YES forKey:@"SkipFailedStreams"];
+    assert(!TLStreamRejection(video, stream));
+    TLRejectStream(video, stream, TLBadProfile);
+    assert(TLStreamRejection(video, stream) == TLBadProfile);
+    assert(!TLStreamRejection(@"abcdefghij0", stream));
+    stream.client = @"ANDROID";
+    assert(!TLStreamRejection(video, stream));
+    stream.client = @"VISIONOS";
+    stream.rendition = @"240p";
+    assert(!TLStreamRejection(video, stream));
+    [settings removeObjectForKey:@"SkipFailedStreams"];
+    stream.rendition = @"360p";
+    assert(!TLStreamRejection(video, stream));
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     checkLog();
+    checkAdvanced();
     checkPages();
     checkPlayback();
     checkConnections();
@@ -389,6 +463,11 @@ int main(void) {
     assert([ordered count] == 3 && [ordered objectAtIndex:0] == one &&
            [ordered objectAtIndex:1] == selected && [ordered objectAtIndex:2] == two);
     assert([[TLPreferBaseline([NSArray arrayWithObject:selected]) lastObject] isEqual:selected]);
+    one.bandwidth = 650000;
+    same.bandwidth = 420000;
+    ordered = TLPreferBaseline([NSArray arrayWithObjects:one, selected, same, nil]);
+    assert([ordered objectAtIndex:0] == same && [ordered objectAtIndex:1] == one);
+    assert([ordered lastObject] == selected);
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
     assert(TLSeekTime(20, 60, -15) == 5 && TLSeekTime(0, 0, 10) < 0);
     unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,

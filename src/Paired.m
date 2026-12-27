@@ -33,7 +33,7 @@ static int readBytes(void *input, void *bytes, int length) {
     return count;
 }
 
-static int probeOnce(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined) {
+static int probeOnce(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined, TLStream *stream) {
     if ([job cancelled]) return TLTruncated;
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *fields = [NSDictionary dictionaryWithObjectsAndKeys:agent, @"User-Agent",
@@ -46,7 +46,12 @@ static int probeOnce(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOO
     int result;
     if (http.status != 200 && http.status != 206) result = audio ? TLAudioHTTP : TLVideoHTTP;
     else if (audio) result = TLProbeAudio(readBytes, &reader, *time);
-    else result = TLProbeVideoClock(readBytes, &reader, time, combined, &clockPID, &clockSource);
+    else {
+        TLVideoInfo info = {.legacy=stream.strictProfile};
+        result = TLProbeVideoProfile(readBytes, &reader, time, combined, &clockPID, &clockSource,
+                                     stream.inspect ? &info : NULL);
+        if (stream.inspect) result = TLApplyVideoInfo(stream, &info, result);
+    }
     if (result == TLMP4) reader.container = "MP4";
     if (![job cancelled]) {
         if (!audio && result > 0)
@@ -58,11 +63,11 @@ static int probeOnce(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOO
     return result;
 }
 
-static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined) {
-    int result = probeOnce(url, agent, job, time, audio, combined);
+static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL audio, BOOL combined, TLStream *stream) {
+    int result = probeOnce(url, agent, job, time, audio, combined, stream);
     if (![job cancelled] && (result == TLVideoHTTP || result == TLAudioHTTP || result == TLTruncated)) {
         TLImportantLog(@"HLS retrying first %@ segment with existing playlist", audio ? @"audio" : @"video");
-        result = probeOnce(url, agent, job, time, audio, combined);
+        result = probeOnce(url, agent, job, time, audio, combined, stream);
     }
     return result;
 }
@@ -193,13 +198,15 @@ int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     if ([job cancelled]) return TLTruncated;
     if (![video renderWithAudio:paired ? audio : nil prefix:paired ? @"" : @"v" legacy:stream.legacy])
         return TLBadPlaylist;
-    if (job && (stream.legacy || stream.needsTrackProbe || stream.backgroundAudio)) {
+    if (job && (stream.legacy || stream.needsTrackProbe || stream.backgroundAudio || stream.inspect)) {
         int64_t time = 0;
-        status = probe([video URLForSequence:video.sequence], stream.agent, job, &time, NO, !audio);
-        if (status <= 0 && (stream.legacy || stream.needsTrackProbe)) return status;
+        status = probe([video URLForSequence:video.sequence], stream.agent, job, &time, NO, !audio, stream);
+        if (status <= 0 && (stream.legacy || stream.needsTrackProbe || stream.inspect)) return status;
+        if (stream.inspect && !stream.format)
+            stream.format = [NSString stringWithFormat:@"HLS MPEG-TS %dp", stream.height];
         if ((paired || stream.backgroundAudio) && status > 0) {
             status = probe([audio URLForSequence:video.ended ? audio.sequence : video.sequence],
-                           stream.agent, job, &time, YES, NO);
+                           stream.agent, job, &time, YES, NO, nil);
             if (paired && status <= 0) return status;
             if (stream.backgroundAudio && status > 0) stream.audioFormat = status;
             if (paired) stream.format = [stream.format stringByAppendingString:@" (combined)"];
