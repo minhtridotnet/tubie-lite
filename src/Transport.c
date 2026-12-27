@@ -409,6 +409,61 @@ static int nextFrame(Track *audio) {
     return size > 9 ? size : -1;
 }
 
+// AAC frames can cross both TS packet and PES boundaries.
+typedef struct {
+    Track track;
+    int offset;
+} AudioPayload;
+
+static int readPayload(void *source, void *bytes, int length) {
+    AudioPayload *input = source;
+    Track *track = &input->track;
+    unsigned char *packet = track->packet;
+    while (input->offset == Packet) {
+        int status = nextPacket(track);
+        if (status <= 0) return status;
+        input->offset = payload(packet);
+        if (packet[1] & 0x40) input->offset += 9 + packet[input->offset+8];
+    }
+    int count = Packet-input->offset;
+    if (count > length) count = length;
+    memcpy(bytes, packet+input->offset, (size_t)count);
+    input->offset += count;
+    return count;
+}
+
+int TLExtractAAC(TLReadBytes readBytes, void *source, TLWriteBytes output, void *destination) {
+    AudioPayload input = {.track={.read=readBytes, .input=source, .outputPID=AudioPID}, .offset=Packet};
+    Track *track = &input.track;
+    unsigned char *p = track->packet;
+    if (readExact(track, p, 10) != 1) return TLTruncated;
+    Track frames = {.read=readBytes, .input=source};
+    if (!memcmp(p, "ID3", 3)) {
+        if (!packedTimestamp(track)) return TLNoTimestamp;
+    } else {
+        if (container(p) != 1) return TLUnknownContainer;
+        if (readExact(track, p+10, Packet-10) != 1) return TLTruncated;
+        Program program = {0};
+        int result = readProgram(track, &program);
+        if (result < 0) return result;
+        if (!program.audio) return TLNoAudio;
+        track->pid = program.audio;
+        track->available = 1;
+        frames.read = readPayload;
+        frames.input = &input;
+    }
+    unsigned char frame[8192];
+    for (;;) {
+        int size = nextFrame(&frames);
+        if (!size) return frames.frames ? 1 : TLNoAudio;
+        if (size < 0) return TLBadAudio;
+        memcpy(frame, frames.packet, 7);
+        if (readExact(&frames, frame+7, size-7) != 1) return TLTruncated;
+        if (!output(destination, frame, size)) return TLWriteFailed;
+        frames.frames++;
+    }
+}
+
 static int writeFrame(Track *audio, Output *out) {
     int size = audio->available;
     uint64_t pts = audio->time;
@@ -574,7 +629,10 @@ int TLProbeVideoProfile(TLReadBytes readBytes, void *video, int64_t *time, int r
         *time = track.time;
         if (clockPID) *clockPID = track.clockPID;
         if (clockSource) *clockSource = track.hasClock ? "source PCR" : track.hasDTS ? "DTS" : "PTS";
-        if (info) result = parameters(&track, info);
+        if (info) {
+            result = parameters(&track, info);
+            if (result == TLTruncated && info->legacy) result = TLNoParameters;
+        }
     }
     return result;
 }

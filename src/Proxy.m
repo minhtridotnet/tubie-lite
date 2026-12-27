@@ -91,7 +91,7 @@ static BOOL sendText(int fd, NSString *text) {
     finitePair = pairLock && videoList.ended;
     refreshed = [NSDate timeIntervalSinceReferenceDate];
     [NSThread detachNewThreadSelector:@selector(acceptRequests) toTarget:self withObject:nil];
-    BOOL master = bufferSegments || (stream.audio && !pairLock);
+    BOOL master = stream.audio && !pairLock;
     NSString *file = stream.variant ? (master ? @"master.m3u8" : @"video.m3u8") : @"video.mp4";
     TLLog(@"proxy listening port=%u type=%@", ntohs(address.sin_port), file);
     return [NSURL URLWithString:[prefix stringByAppendingString:file]];
@@ -358,9 +358,7 @@ static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination,
     NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
     if ([key hasSuffix:@".m3u8"] && stream.variant) {
         NSData *body = nil;
-        if ([key isEqualToString:@"master.m3u8"] && bufferSegments) {
-            body = [TLLegacyMaster(stream) dataUsingEncoding:NSUTF8StringEncoding];
-        } else if ([key isEqualToString:@"master.m3u8"] && stream.audio && !pairLock) {
+        if ([key isEqualToString:@"master.m3u8"] && stream.audio && !pairLock) {
             NSString *text = [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@audio.m3u8\"\n%@\n%@video.m3u8\n", prefix, stream.variant, prefix];
             body = [text dataUsingEncoding:NSUTF8StringEncoding];
         } else if ([key isEqualToString:@"video.m3u8"]) body = [self playlistBody:NO];

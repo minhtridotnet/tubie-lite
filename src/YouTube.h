@@ -1,7 +1,7 @@
 #import "Media.h"
 
 typedef enum {
-    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated
+    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster
 } TLAction;
 
 @class TLJob;
@@ -13,7 +13,7 @@ typedef enum {
     TLAction action;
     NSString *input;
     id<TLJobDelegate> delegate;
-    BOOL forceHLS, cancelled, legacy, showShorts, preferBaseline;
+    BOOL cancelled, legacy, showShorts, preferBaseline;
     NSTimeInterval queued;
     id result;
     NSArray *candidates;

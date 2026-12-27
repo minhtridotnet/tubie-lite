@@ -182,6 +182,12 @@ static TLPlaylist *loadPlaylist(NSURL *url, NSString *agent, TLJob *job, BOOL au
 }
 @end
 
+TLPlaylist *TLRefreshAudio(TLStream *stream) {
+    int failure = 0;
+    TLPlaylist *list = loadPlaylist(stream.audio ?: stream.url, stream.agent, nil, YES, &failure);
+    return [list storeIndex] ? list : nil;
+}
+
 int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     int status = 0, audioStatus = 0;
     BOOL paired = stream.legacy && stream.audio;

@@ -312,9 +312,26 @@ static void checkAdvanced(void) {
     info.width = 426;
     info.height = 240;
     assert(TLApplyVideoInfo(stream, &info, 1) == 1 && stream.height == 240);
-    assert(![TLLowerVariants(stream) count]);
-    stream.bandwidth = 450000;
-    assert([TLLegacyMaster(stream) isEqualToString:@"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=450000\nvideo.m3u8\n"]);
+    assert(TLChooseAudio(TLPreloadExit, YES, YES, YES) == TLOfferAudio);
+    assert(TLChooseAudio(TLPlaybackError, YES, YES, NO) == TLOfferAudio);
+    assert(TLChooseAudio(TLPlaybackError, YES, YES, YES) == TLStartAudio);
+    assert(TLChooseAudio(TLPlaybackError, NO, YES, YES) == TLNoAudioFallback);
+    assert(TLChooseAudio(TLPlaybackError, YES, NO, YES) == TLNoAudioFallback);
+    assert(TLChooseAudio(TLNetworkError, YES, YES, YES) == TLNoAudioFallback);
+    assert(TLChooseAudio(TLCompleted, YES, YES, YES) == TLNoAudioFallback);
+    assert(TLChooseAudio(TLDismissed, YES, YES, YES) == TLNoAudioFallback);
+    stream.strictProfile = YES;
+    info.weightedBipred = 1;
+    assert(TLApplyVideoInfo(stream, &info, TLBadProfile) == 1 && stream.suspect);
+    info.profile = 100;
+    assert(TLApplyVideoInfo(stream, &info, TLBadProfile) == TLBadProfile);
+    assert([TLRepairTemplate(pattern) isEqualToString:@"https://example.org/%id%?quality=%height%"]);
+    assert([[TLTubeRepairURL(@"https://example.org/%id%?q=%height%&x=%20", video, 360) absoluteString]
+            isEqualToString:@"https://example.org/abcdefghijk?q=360&x=%20"]);
+    assert([[TLPosterURL(video, NO) path] hasSuffix:@"mqdefault.jpg"]);
+    assert([[TLPosterURL(video, YES) path] hasSuffix:@"sddefault.jpg"]);
+    assert(TLGridRows(40, 3) == 14 && TLGridRows(40, 4) == 10);
+    assert(TLGridRows(0, 3) == 0 && TLGridRows(1, 4) == 1 && TLGridRows(5, 4) == 2);
     [settings removeObjectForKey:@"SkipFailedStreams"];
     TLRejectStream(video, stream, TLBadProfile);
     [settings setBool:YES forKey:@"SkipFailedStreams"];
@@ -340,6 +357,20 @@ int main(void) {
     checkPlayback();
     checkConnections();
     checkSearch();
+    TLJSON *liveSearch = parse(@"[{\"videoRenderer\":{\"videoId\":\"abcdefghij0\",\"title\":\"Live\","
+        "\"lengthText\":\"1:10\",\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_LIVE_NOW\"}}]}},"
+        "{\"lockupViewModel\":{\"contentId\":\"abcdefghij1\",\"metadata\":{\"title\":\"Multi\"},"
+        "\"contentImage\":[{\"thumbnailBadgeViewModel\":{\"text\":\"1:00\"}},"
+        "{\"thumbnailBadgeViewModel\":{\"badgeStyle\":\"THUMBNAIL_BADGE_STYLE_LIVE\"}}]}},"
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij2\",\"title\":\"Archive\",\"lengthText\":\"10:04\","
+        "\"isLiveContent\":true,\"isLive\":false}},"
+        "{\"videoRenderer\":{\"videoId\":\"abcdefghij3\",\"title\":\"Watching\",\"viewCountText\":\"34 watching\"}}]");
+    NSArray *results = TLVideos(liveSearch, 1, TLHomeVideos);
+    assert([results count] == 4);
+    assert([[[results objectAtIndex:0] objectForKey:@"duration"] isEqualToString:@"Live"]);
+    assert([[[results objectAtIndex:1] objectForKey:@"duration"] isEqualToString:@"Live"]);
+    assert([[[results objectAtIndex:2] objectForKey:@"duration"] isEqualToString:@"10:04"]);
+    assert([[[results objectAtIndex:3] objectForKey:@"duration"] isEqualToString:@"Live"]);
     assert([[TLThumbnailURL(@"abcdefghijk") absoluteString] isEqualToString:@"https://i.ytimg.com/vi/abcdefghijk/default.jpg"]);
     NSString *route = @"/abcd1234/";
     assert([TLProxyKey(@"/abcd1234/video.mp4", route) isEqualToString:@"video.mp4"]);
@@ -453,12 +484,6 @@ int main(void) {
     two.client = @"VISIONOS";
     TLStream *same = [TLVariants(combined, base, YES) objectAtIndex:0];
     same.client = selected.client;
-    TLStream *equal = [TLVariants(master, base, YES) lastObject];
-    selected.alternatives = [NSArray arrayWithObjects:two, one, equal, same, nil];
-    NSArray *lower = TLLowerVariants(selected);
-    assert([lower count] == 3 && [lower objectAtIndex:0] == same &&
-           [lower objectAtIndex:1] == one && [lower objectAtIndex:2] == two);
-    assert(![TLLowerVariants(two) count]);
     NSArray *ordered = TLPreferBaseline([NSArray arrayWithObjects:selected, two, one, nil]);
     assert([ordered count] == 3 && [ordered objectAtIndex:0] == one &&
            [ordered objectAtIndex:1] == selected && [ordered objectAtIndex:2] == two);
@@ -500,9 +525,16 @@ int main(void) {
     assert([output rangeOfString:@"#EXT-X-DISCONTINUITY-SEQUENCE:1"].location != NSNotFound);
     assert([[[window URLForSequence:54] path] isEqualToString:@"/4.ts"]);
     assert([window durationAt:54] == 5 && [window durationAt:53] == 0);
+    double seconds = 17.5;
+    assert([window duration] == 0 && [window sequenceForTime:&seconds] == 54 && seconds == 0);
     assert([single durationAt:0] == 4.75);
     [live appendString:@"#EXT-X-ENDLIST\n"];
-    assert(parsePlaylist(live, base).count == 12);
+    TLPlaylist *recording = parsePlaylist(live, base);
+    assert(recording.count == 12 && [recording duration] == 60);
+    seconds = 17.5;
+    assert([recording sequenceForTime:&seconds] == 53 && seconds == 15);
+    seconds = 60;
+    assert([recording sequenceForTime:&seconds] == 61 && seconds == 55);
     assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base));
     assert(!parsePlaylist(@"#EXTM3U\n#EXTINF:4,\n1.m4s?key=1", base));
     assert(!parsePlaylist(@"#EXTM3U\n#EXTINF:4,\nhttps://cdn.example.org/mime/video%2Fmp4/1.ts", base));

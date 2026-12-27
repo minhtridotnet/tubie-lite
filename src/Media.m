@@ -9,7 +9,7 @@
 @synthesize url, audio, client, agent, format, variant, duration, expires;
 @synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat, height, codecs, frameRate;
 @synthesize alternatives, videoList, audioList;
-@synthesize inspect, strictProfile, bandwidth, resolution, rendition, requestedHeight;
+@synthesize inspect, strictProfile, suspect, bandwidth, resolution, rendition, requestedHeight;
 - (void)dealloc {
     [url release];
     [audio release];
@@ -54,16 +54,39 @@ int TLResolution(void) {
     return height == 144 || height == 240 || height == 360 ? height : 0;
 }
 
+BOOL TLArmv6(void) {
+#if defined(__ARM_ARCH) && __ARM_ARCH == 6
+    return YES;
+#else
+    return NO;
+#endif
+}
+
+NSUInteger TLGridRows(NSUInteger count, NSUInteger columns) {
+    return columns ? count / columns + (count % columns != 0) : 0;
+}
+
+NSURL *TLPosterURL(NSString *videoID, BOOL pad) {
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/%@.jpg",
+                                 videoID, pad ? @"sddefault" : @"mqdefault"]];
+}
+
+NSString *TLRepairTemplate(NSString *pattern) {
+    NSString *value = [pattern stringByReplacingOccurrencesOfString:@"{id}" withString:@"%id%"];
+    return [value stringByReplacingOccurrencesOfString:@"{height}" withString:@"%height%"];
+}
+
 NSURL *TLTubeRepairURL(NSString *pattern, NSString *videoID, int height) {
+    pattern = TLRepairTemplate(pattern);
     if (![pattern hasPrefix:@"https://"] || [pattern length] > 2048 || !TLVideoID(videoID) ||
-        [pattern rangeOfString:@"{id}"].location == NSNotFound ||
+        [pattern rangeOfString:@"%id%"].location == NSNotFound ||
         [pattern rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound)
         return nil;
     NSRange path = [pattern rangeOfString:@"/" options:0 range:NSMakeRange(8, [pattern length]-8)];
-    if (path.location == NSNotFound || [[pattern substringToIndex:path.location] rangeOfString:@"{"].location != NSNotFound)
+    if (path.location == NSNotFound || [[pattern substringToIndex:path.location] rangeOfString:@"%"].location != NSNotFound)
         return nil;
-    NSString *value = [pattern stringByReplacingOccurrencesOfString:@"{id}" withString:videoID];
-    value = [value stringByReplacingOccurrencesOfString:@"{height}" withString:
+    NSString *value = [pattern stringByReplacingOccurrencesOfString:@"%id%" withString:videoID];
+    value = [value stringByReplacingOccurrencesOfString:@"%height%" withString:
              height ? [NSString stringWithFormat:@"%d", height] : @"auto"];
     if ([value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"{}#\\"]].location != NSNotFound)
         return nil;
@@ -108,20 +131,27 @@ void TLRejectStream(NSString *videoID, TLStream *stream, int reason) {
     }
 }
 
-NSString *TLLegacyMaster(TLStream *stream) {
-    return [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=%d\nvideo.m3u8\n",
-            stream.bandwidth > 0 ? stream.bandwidth : 500000];
-}
-
 int TLApplyVideoInfo(TLStream *stream, TLVideoInfo *info, int status) {
     TLLog(@"H264 client=%@ profile_idc=%d constraints=0x%02x level_idc=%d size=%dx%d CABAC=%d weighted_pred_flag=%d weighted_bipred_idc=%d groups=%d interlaced=%d",
           stream.client, info->profile, info->flags, info->level, info->width, info->height,
           info->cabac, info->weightedPred, info->weightedBipred, info->groups, info->interlaced);
+    // A missing SPS/PPS in a bounded TS sample is inconclusive, especially for a live window.
+    if (stream.strictProfile && ((stream.variant && status == TLNoParameters) ||
+        (status == TLBadProfile && (info->profile == 66 || info->profile == 77)))) {
+        stream.suspect = YES;
+        if (!info->width || !info->height) return stream.height && stream.variant ? 1 : status;
+        status = 1;
+    }
     if (status < 0) return status;
     int height = MIN(info->width, info->height);
     if (height < 144 || height > 360 || MAX(info->width, info->height) > 640 ||
         (stream.requestedHeight && stream.requestedHeight != height)) return TLQualityUnavailable;
-    if (stream.height && stream.height != height) return TLBadVideo;
+    if (stream.height && stream.height != height) {
+        if (!stream.strictProfile) return TLBadVideo;
+        stream.suspect = YES;
+        if (stream.variant) stream.format = [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
+        else return TLBadVideo;
+    }
     stream.height = height;
     stream.resolution = [NSString stringWithFormat:@"%dx%d", info->width, info->height];
     if (!stream.codecs) stream.codecs = [NSString stringWithFormat:@"avc1.%02x%02x%02x",
@@ -369,21 +399,11 @@ NSArray *TLPreferBaseline(NSArray *variants) {
     return preferred;
 }
 
-NSArray *TLLowerVariants(TLStream *selected) {
-    NSMutableArray *lower = [NSMutableArray array];
-    if (selected.requestedHeight) return lower;
-    for (TLStream *candidate in selected.alternatives) {
-        if (candidate.height < 144 || candidate.height >= selected.height) continue;
-        BOOL sameClient = [candidate.client isEqualToString:selected.client];
-        NSUInteger index = 0;
-        for (TLStream *other in lower) {
-            if (other.height < candidate.height) break;
-            if (other.height == candidate.height && sameClient && ![other.client isEqualToString:selected.client]) break;
-            index++;
-        }
-        [lower insertObject:candidate atIndex:index];
-    }
-    return lower;
+TLAudioFallback TLChooseAudio(TLPlaybackOutcome outcome, BOOL armv6, BOOL available, BOOL automatic) {
+    if (!armv6 || !available) return TLNoAudioFallback;
+    if (outcome == TLPreloadExit) return TLOfferAudio;
+    if (outcome == TLPlaybackError) return automatic ? TLStartAudio : TLOfferAudio;
+    return TLNoAudioFallback;
 }
 
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length) {

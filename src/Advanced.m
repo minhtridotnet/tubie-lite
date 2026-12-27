@@ -6,7 +6,7 @@
 - (void)hidePanel:(UIViewController *)panel;
 @end
 
-enum { Overview, Uploads, Live, Quality, Repair, SkipFailures };
+enum { Overview, Uploads, Live, Quality, Repair, SkipFailures, AutoAudio };
 static const int heights[] = {0, 144, 240, 360};
 
 static NSString *label(int height) {
@@ -44,7 +44,7 @@ static NSArray *clientList(NSInteger panel) {
         address = [[UITextField alloc] initWithFrame:CGRectMake(10, 6, 260, 32)];
         address.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         address.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
-        address.placeholder = @"https://example.org/play/{id}";
+        address.placeholder = @"https://example.org/play/%id%";
         address.text = [[NSUserDefaults standardUserDefaults] stringForKey:@"TubeRepairURL"];
         address.autocapitalizationType = UITextAutocapitalizationTypeNone;
         address.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -73,7 +73,7 @@ static NSArray *clientList(NSInteger panel) {
     NSString *value = [address.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if ([value length] && !TLTubeRepairURL(value, @"abcdefghijk", TLResolution())) {
         UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:@"Invalid TubeRepair URL"
-            message:@"Use an HTTPS playback URL with {id} and optionally {height}."
+            message:@"Use an HTTPS playback URL with %id% and optionally %height%."
             delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
         [alert show];
         return;
@@ -92,18 +92,22 @@ static NSArray *clientList(NSInteger panel) {
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (clients) return [clients count];
     if (panel == Quality) return 4;
-    return panel == Repair ? 1 : 5;
+    return panel == Repair ? 1 : TLArmv6() ? 6 : 5;
+}
+
+- (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
+    return panel == Overview && path.row+1 == AutoAudio ? 60 : 44;
 }
 
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (clients) return @"Drag to change the order. The first client has priority.";
     if (panel == Quality) return @"A fixed resolution requires an exact match.";
-    if (panel == Repair) return @"Used last. Enter an HTTPS URL that returns MP4 or HLS. Use {id} for the video ID and optionally {height} for the resolution or auto. Clear the field and save to disable.";
+    if (panel == Repair) return @"Used last. Enter an HTTPS URL that returns MP4 or HLS. Use %id% for the video ID and optionally %height% for the resolution or auto. Clear the field and save to disable.";
     return @"Skip failed streams remembers the video, client and rendition until the next launch.";
 }
 
 - (void)changeSkip:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:@"SkipFailedStreams"];
+    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:sender.tag == AutoAudio ? @"AutoAudio" : @"SkipFailedStreams"];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -126,15 +130,21 @@ static NSArray *clientList(NSInteger panel) {
     } else {
         NSInteger row = path.row + 1;
         NSArray *titles = [NSArray arrayWithObjects:@"Normal videos", @"Live streams", @"Resolution",
-                           @"TubeRepair URL", @"Skip failed streams", nil];
+                           @"TubeRepair URL", @"Skip failed streams", @"Automatically play audio after video failure", nil];
         cell.textLabel.text = [titles objectAtIndex:path.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (row == Uploads || row == Live) cell.detailTextLabel.text = [clientList(row) objectAtIndex:0];
         if (row == Quality) cell.detailTextLabel.text = label(TLResolution());
         if (row == Repair) cell.detailTextLabel.text = [[settings stringForKey:@"TubeRepairURL"] length] ? @"Set" : @"Off";
-        if (row == SkipFailures) {
+        if (row == SkipFailures || row == AutoAudio) {
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            if (row == AutoAudio) {
+                cell.textLabel.numberOfLines = 2;
+                cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
+            }
             UISwitch *toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
-            toggle.on = [settings boolForKey:@"SkipFailedStreams"];
+            toggle.tag = row;
+            toggle.on = [settings boolForKey:row == AutoAudio ? @"AutoAudio" : @"SkipFailedStreams"];
             [toggle addTarget:self action:@selector(changeSkip:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -148,7 +158,7 @@ static NSArray *clientList(NSInteger panel) {
     if (panel == Quality) {
         [[NSUserDefaults standardUserDefaults] setInteger:heights[path.row] forKey:@"Resolution"];
         [self.navigationController popViewControllerAnimated:YES];
-    } else if (panel == Overview && path.row + 1 != SkipFailures) {
+    } else if (panel == Overview && path.row + 1 < SkipFailures) {
         TLAdvanced *next = [[[TLAdvanced alloc] init] autorelease];
         next->panel = path.row + 1;
         next.title = [table cellForRowAtIndexPath:path].textLabel.text;

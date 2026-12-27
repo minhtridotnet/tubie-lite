@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import "Proxy.h"
+#import "Listening.h"
 
 typedef enum { TLPlayIcon, TLPauseIcon, TLExpandIcon, TLCollapseIcon, TLCloseIcon } TLControlIcon;
 UIImage *TLPlaybackIcon(TLControlIcon icon);
@@ -14,8 +15,10 @@ BOOL TLBackgroundEnabled(void);
 - (void)playbackEnded:(TLPlaybackOutcome)outcome;
 @end
 
-@interface TLPlayer : UIView {
+@interface TLPlayer : UIView <TLListeningDelegate> {
     MPMoviePlayerController *movie, *audioMovie;
+    TLListening *listening;
+    UIImageView *audioArt;
     BOOL wantsPlayback, resumeInBackground, suspended, wasFullscreen, customFullscreen;
     NSTimeInterval position;
     TLProxy *proxy;
@@ -33,6 +36,9 @@ BOOL TLBackgroundEnabled(void);
     NSTimeInterval started;
 }
 - (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
+- (BOOL)startAudio:(TLStream *)source video:(NSString *)video image:(UIImage *)image delegate:(id<TLPlayerDelegate>)target;
+- (BOOL)audioOnly;
+- (void)setAudioImage:(UIImage *)image;
 - (void)stop;
 - (void)clearConnections;
 - (void)showStats;

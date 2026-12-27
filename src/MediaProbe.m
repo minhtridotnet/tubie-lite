@@ -50,14 +50,13 @@ static int readAt(void *source, int64_t offset, void *bytes, int length) {
     return 1;
 }
 
-int TLProbeDirect(TLStream *stream, TLJob *job, BOOL repair, BOOL allowMP4) {
+int TLProbeDirect(TLStream *stream, TLJob *job, BOOL repair) {
     MP4Reader reader = {.job=job, .stream=stream};
     if (!fill(&reader, 0, stream.inspect ? 4096 : 1024)) return TLVideoHTTP;
     NSData *prefix = [NSData dataWithBytes:reader.bytes length:reader.used];
     int type = TLRepairFormat(prefix);
     if (repair && (type == TLMasterHLS || type == TLMediaHLS)) return type;
     if (type != TLDirectMP4) return TLUnknownContainer;
-    if (!allowMP4) return TLDirectMP4;
     if (stream.inspect) {
         TLVideoInfo info = {.legacy=stream.strictProfile};
         int status = TLInspectMP4(readAt, &reader, &info);

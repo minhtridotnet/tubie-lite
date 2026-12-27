@@ -56,21 +56,45 @@ NSString *TLVideoSubtitle(NSDictionary *video) {
     return [NSString stringWithFormat:@"%@ \u00b7 %@", duration, author];
 }
 
+static BOOL liveBadge(TLJSON *json, int node, NSString **time) {
+    if (!node) return NO;
+    int badge = [json field:@"thumbnailBadgeViewModel" in:node];
+    if (!badge) badge = [json field:@"metadataBadgeRenderer" in:node];
+    if (!badge) badge = [json field:@"thumbnailOverlayTimeStatusRenderer" in:node];
+    if (badge) {
+        NSString *style = [json string:[json field:@"badgeStyle" in:badge]] ?: [json string:[json field:@"style" in:badge]];
+        NSString *label = [json text:[json field:@"text" in:badge]] ?: [json text:[json field:@"label" in:badge]];
+        if ([style hasSuffix:@"LIVE"] || [style hasSuffix:@"LIVE_NOW"] ||
+            ([label length] && [label caseInsensitiveCompare:@"LIVE"] == NSOrderedSame)) return YES;
+        if (!*time && [label length] && [label rangeOfString:@":"].location != NSNotFound) *time = label;
+        return NO;
+    }
+    for (int child = [json first:node]; child; child = [json next:child])
+        if (liveBadge(json, child, time)) return YES;
+    return NO;
+}
+
 static NSString *videoDuration(TLJSON *json, int node) {
-    int overlay = [json find:@"thumbnailOverlayTimeStatusRenderer" in:[json field:@"thumbnailOverlays" in:node]];
-    int badge = [json find:@"thumbnailBadgeViewModel" in:[json field:@"contentImage" in:node]];
-    if (!badge) badge = [json find:@"thumbnailBadgeViewModel" in:[json field:@"thumbnail" in:node]];
-    NSString *style = [json string:[json field:@"badgeStyle" in:badge]];
-    if ([[json string:[json field:@"style" in:overlay]] isEqualToString:@"LIVE"] ||
-        (style && [style rangeOfString:@"LIVE"].location != NSNotFound))
-        return @"Live";
+    NSString *live = [json string:[json field:@"isLive" in:node]];
+    NSString *recording = [json string:[json field:@"isLiveContent" in:node]];
+    int broadcast = [json field:@"liveBroadcastDetails" in:node];
+    if ([live boolValue] || [[json string:[json field:@"isLiveNow" in:node]] boolValue] ||
+        [[json string:[json field:@"isLiveNow" in:broadcast]] boolValue]) return @"Live";
+    NSString *time = nil;
+    BOOL badge = liveBadge(json, [json field:@"badges" in:node], &time) ||
+                 liveBadge(json, [json field:@"thumbnailOverlays" in:node], &time) ||
+                 liveBadge(json, [json field:@"contentImage" in:node], &time) ||
+                 liveBadge(json, [json field:@"thumbnail" in:node], &time);
+    NSString *views = [json text:[json field:@"viewCountText" in:node]];
+    BOOL watching = [views length] && [views rangeOfString:@"watching" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    if ((badge || watching) && ![json field:@"endTimestamp" in:broadcast] &&
+        !([recording boolValue] && live && ![live boolValue])) return @"Live";
     NSString *text = [json text:[json field:@"lengthText" in:node]];
     if (![text length]) text = [json text:[json field:@"durationText" in:node]];
-    if (![text length]) text = [json text:[json field:@"text" in:overlay]];
-    if (![text length]) text = [json text:[json field:@"text" in:badge]];
-    if ([text length] && [text caseInsensitiveCompare:@"LIVE"] == NSOrderedSame) return @"Live";
+    if ([text length] && [text caseInsensitiveCompare:@"LIVE"] == NSOrderedSame &&
+        ![json field:@"endTimestamp" in:broadcast]) return @"Live";
     if ([text rangeOfString:@":"].location != NSNotFound) return text;
-    return TLDuration([json string:[json field:@"lengthSeconds" in:node]]);
+    return time ?: TLDuration([json string:[json field:@"lengthSeconds" in:node]]);
 }
 
 static BOOL shortDuration(TLJSON *json, int node) {

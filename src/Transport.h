@@ -31,6 +31,8 @@ int TLProbeVideoProfile(TLReadBytes readBytes, void *video, int64_t *time, int r
                         int *clockPID, const char **clockSource, TLVideoInfo *info);
 typedef int (*TLReadAt)(void *source, int64_t offset, void *bytes, int length);
 int TLInspectMP4(TLReadAt readAt, void *source, TLVideoInfo *info);
+// Delivers complete ADTS frames, including their headers, from one HLS segment.
+int TLExtractAAC(TLReadBytes readBytes, void *source, TLWriteBytes output, void *destination);
 int TLProbeAudio(TLReadBytes readBytes, void *audio, int64_t videoTime);
 int TLInspectTracks(const unsigned char *bytes, size_t length);
 typedef struct {

@@ -200,7 +200,7 @@ int TLInspectMP4(TLReadAt read, void *source, TLVideoInfo *info) {
     if (!box(read, source, 0, root.end, &entry) || memcmp(entry.type, "ftyp", 4)) return TLBadMP4;
     root.start = entry.end;
     if (!child(read, source, root, "moov", &moov) || moov.end-moov.start > 256*1024) return TLBadMP4;
-    int video = 0, audio = 0;
+    int video = 0, audio = 0, profile = 1;
     for (int64_t pos = moov.start; pos < moov.end;) {
         Box track, desc, avcc;
         if (!box(read, source, pos, moov.end, &track)) return TLBadMP4;
@@ -217,9 +217,9 @@ int TLInspectMP4(TLReadAt read, void *source, TLVideoInfo *info) {
         if (video || entry.end-entry.start < 78) return TLBadMP4;
         entry.start += 78;
         if (!child(read, source, entry, "avcC", &avcc)) return TLNoParameters;
-        int status = configuration(read, source, avcc, info);
-        if (status < 0) return status;
+        profile = configuration(read, source, avcc, info);
+        if (profile < 0 && profile != TLBadProfile) return profile;
         video = 1;
     }
-    return !video ? TLNoVideo : !audio ? TLNoAudio : 1;
+    return !video ? TLNoVideo : !audio ? TLNoAudio : profile;
 }

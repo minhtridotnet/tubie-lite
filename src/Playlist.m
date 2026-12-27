@@ -190,6 +190,26 @@ int TLPlaylistFailure(NSString *text) {
     return YES;
 }
 
+- (double)duration {
+    if (!ended) return 0;
+    double seconds = 0;
+    for (NSUInteger i = 0; i < count; i++) seconds += [self durationAt:sequence+i];
+    return seconds;
+}
+
+- (long long)sequenceForTime:(double *)seconds {
+    double offset = 0;
+    long long number = sequence;
+    for (NSUInteger i = 1; ended && i < count; i++) {
+        double next = offset + [self durationAt:number];
+        if (next > *seconds) break;
+        offset = next;
+        number++;
+    }
+    *seconds = offset;
+    return number;
+}
+
 - (double)durationAt:(long long)number {
     Segment item;
     return [self segment:&item at:number] ? item.seconds : 0;

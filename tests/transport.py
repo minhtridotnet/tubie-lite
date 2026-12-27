@@ -215,7 +215,7 @@ def check_profiles(transport, video, directory):
             if offset < 0 or offset+length > len(data):
                 return 0
             offsets.append(offset)
-            c.memmove(target, data[offset:offset+length], length)
+            c.memmove(target, bytes(data[offset:offset+length]), length)
             return 1
 
         info = VideoInfo(legacy=1)
@@ -281,6 +281,36 @@ def run(library, directory):
     callback = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int)
     transport = c.CDLL(library)
     check_profiles(transport, video, directory)
+    extract = transport.TLExtractAAC
+    extract.argtypes = [callback, c.c_void_p, callback, c.c_void_p]
+    extract.restype = c.c_int
+
+    def extract_audio(data, expected=1, cancel=False):
+        source = io.BytesIO(data)
+        output = io.BytesIO()
+
+        @callback
+        def read(_, target, length):
+            chunk = source.read(min(13, length))
+            c.memmove(target, chunk, len(chunk))
+            return len(chunk)
+
+        @callback
+        def write(_, target, length):
+            assert 9 < length <= 8191
+            output.write(c.string_at(target, length))
+            return not cancel
+
+        result = extract(read, None, write, None)
+        assert result == expected, (result, expected)
+        return output.getvalue()
+
+    assert extract_audio(audio) == frames
+    assert extract_audio(split_tables(audio)) == frames
+    assert extract_audio(packed_audio(frames, 126000)) == frames
+    extract_audio(video, -11)
+    extract_audio(packed_audio(frames[:-1], 126000), -7)
+    extract_audio(audio, -4, cancel=True)
     combine = transport.TLCombine
     combine.argtypes = [callback, c.c_void_p, c.c_void_p, callback, c.c_void_p]
     combine.restype = c.c_int
@@ -370,6 +400,7 @@ def run(library, directory):
         assert not clocks(data, 257)
         assert clocks(data) == (clocks(picture, 258) or clocks(picture))
         assert mux(picture, sound, kind) == data
+        assert extract_audio(data) == frames
         path = directory / "paired.ts"
         path.write_bytes(data)
         inspect(path)
