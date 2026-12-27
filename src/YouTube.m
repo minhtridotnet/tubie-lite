@@ -169,6 +169,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     if (kind == TLPlay || kind == TLRetryHLS || kind == TLRepair || kind == TLTestRepair || kind == TLAudio || kind == TLAudioHLS) {
         job->liveHint = live;
         job->quality = TLResolution();
+        job->tier = TLQualityTier();
         job->repairTemplate = [(kind == TLTestRepair ? [variants lastObject] :
                                [[NSUserDefaults standardUserDefaults] stringForKey:@"TubeRepairURL"]) copy];
     }
@@ -416,7 +417,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     for (TLStream *variant in variants) {
         index++;
         if ([self cancelled]) return nil;
-        if (quality && variant.height && variant.height != quality) continue;
+        if (variant.tier != tier || (quality && variant.height && variant.height != quality)) continue;
         if (action != TLTestRepair && [self skipStream:variant]) continue;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         BOOL paired = variant.legacy && variant.audio;
@@ -455,7 +456,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     NSURL *base = nil;
     NSString *master = playlist(source.url, source.agent, &base);
     BOOL audioOnly = action == TLAudio || action == TLAudioHLS;
-    NSArray *variants = audioOnly ? TLAudioVariants(master, base) : TLVariants(master, base, legacy);
+    NSArray *variants = audioOnly ? TLAudioVariants(master, base) : TLVariantsForTier(master, base, legacy, tier);
     if (![variants count]) {
         int reason = master ? TLPlaylistFailure(master) : TLVideoHTTP;
         [self recordFailure:reason stream:source];
@@ -470,7 +471,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         variant.duration = source.duration;
         variant.seconds = source.seconds;
         variant.expires = source.expires;
-        variant.inspect = source.inspect;
+        variant.inspect = source.inspect || tier != TLStandard;
         variant.strictProfile = source.strictProfile;
         variant.requestedHeight = quality;
         [matches addObject:variant];
@@ -489,6 +490,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     source.strictProfile = preferBaseline;
     source.inspect = YES;
     source.requestedHeight = quality;
+    source.tier = tier;
     source.expires = [NSDate timeIntervalSinceReferenceDate] + 300;
     source.rendition = [NSString stringWithFormat:@"MP4 direct %d", quality];
     TLImportantLog(@"TubeRepair fallback video=%@ quality=%d scheme=%@", input, quality, [url scheme]);
@@ -512,7 +514,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 }
 
 - (TLStream *)resolve {
-    TLImportantLog(@"resolve video=%@ legacy=%d live=%d quality=%d", input, legacy, liveHint, quality);
+    TLImportantLog(@"resolve video=%@ legacy=%d live=%d quality=%d tier=%d", input, legacy, liveHint, quality, tier);
     if (quality) playbackFailure = TLQualityUnavailable;
     BOOL audioOnly = action == TLAudio || action == TLAudioHLS;
     if (candidates && !audioOnly) {
@@ -562,10 +564,21 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
                           TLDuration(field(json, details, @"lengthSeconds"));
         stream.seconds = [field(json, details, @"lengthSeconds") doubleValue];
         stream.strictProfile = preferBaseline;
-        stream.inspect = preferBaseline || quality != 0;
+        stream.inspect = preferBaseline || quality != 0 || tier != TLStandard;
+        stream.tier = tier;
         stream.requestedHeight = quality;
         double ttl = [field(json, streaming, @"expiresInSeconds") doubleValue];
         stream.expires = [NSDate timeIntervalSinceReferenceDate] + (ttl > 0 ? ttl : 300);
+        if ([hls hasPrefix:@"https://"]) stream.url = [NSURL URLWithString:hls];
+        BOOL preferHLS = !audioOnly && tier != TLStandard && stream.url;
+        if (preferHLS) {
+            TLStream *selected = [[self selectVariant:[self variantsFor:stream]] retain];
+            if (selected) {
+                [stream release];
+                [page drain];
+                return [selected autorelease];
+            }
+        }
         NSUInteger index = 0;
         for (NSURL *url in urls) {
             if ([self cancelled]) break;
@@ -577,6 +590,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
             mp4.inspect = stream.inspect;
             mp4.strictProfile = stream.strictProfile;
             mp4.requestedHeight = quality;
+            mp4.tier = tier;
             mp4.height = 360;
             mp4.format = @"MP4 360p (itag 18)";
             mp4.rendition = [NSString stringWithFormat:@"MP4 itag 18, track %lu", (unsigned long)index++];
@@ -592,7 +606,6 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
             }
             if (result < 0) [self recordFailure:result stream:mp4];
         }
-        if ([hls hasPrefix:@"https://"]) stream.url = [NSURL URLWithString:hls];
         TLStream *selected = nil;
         if (audioOnly) {
             for (TLStream *track in (action == TLAudio ? TLDirectAudio(json) : nil)) {
@@ -609,7 +622,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
                 }
             }
             if (stream.url) [audioSources addObject:stream];
-        } else if (stream.url) {
+        } else if (stream.url && !preferHLS) {
             NSArray *variants = [self variantsFor:stream];
             selected = [self selectVariant:preferBaseline ? TLPreferBaseline(variants) : variants];
         }

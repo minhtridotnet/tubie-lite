@@ -22,6 +22,7 @@ typedef enum {
     NSString *continuation;
     NSSet *excludedIDs;
     int playbackFailure, quality;
+    TLVideoTier tier;
     BOOL liveHint;
     NSString *repairTemplate, *repairReport;
 }

@@ -57,7 +57,7 @@ static BOOL sendText(int fd, NSString *text) {
 }
 
 - (BOOL)endedEarly {
-    @synchronized(self) { return finitePair && !requestedLastSegment; }
+    @synchronized(self) { return finiteVideo && !requestedLastSegment; }
 }
 
 - (NSURL *)start:(TLStream *)source bufferSegments:(BOOL)buffer {
@@ -88,7 +88,7 @@ static BOOL sendText(int fd, NSString *text) {
     if (stream.legacy && stream.audio) pairLock = [[NSLock alloc] init];
     videoList = [stream.videoList retain];
     audioList = [stream.audioList retain];
-    finitePair = pairLock && videoList.ended;
+    finiteVideo = videoList.ended;
     refreshed = [NSDate timeIntervalSinceReferenceDate];
     [NSThread detachNewThreadSelector:@selector(acceptRequests) toTarget:self withObject:nil];
     BOOL master = stream.audio && !pairLock;
@@ -221,7 +221,7 @@ static int sendPair(void *context, const void *data, int count) {
 - (int)producePair:(PairOutput *)output state:(TLContinuity *)state {
     @synchronized(self) { if (stopped) return TLWriteFailed; }
     return TLTransferPair(output->pair, stream.agent, connections, sendPair, output, state,
-                          output->sequence, output->discontinuity);
+                          output->sequence, output->discontinuity, stream.tier == TLHighHD);
 }
 
 static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination, TLContinuity *state) {
@@ -392,12 +392,14 @@ static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination,
         if (TLLogEnabled(NO))
             TLLog(@"HLS request sequence=%lld duration=%.3f discontinuity=%d", sequence,
                   [(audio ? audioList : videoList) durationAt:sequence], discontinuity);
+        if (!audio && url && !head && videoList.ended && sequence == videoList.sequence+(long long)videoList.count-1) {
+            @synchronized(self) { requestedLastSegment = YES; }
+            TLLog(@"Final video segment requested index=%lld duration=%.3f", sequence, [videoList durationAt:sequence]);
+        }
         if (paired && url) {
             long long sound = videoList.ended ? audioList.sequence + (sequence-videoList.sequence) : sequence;
             NSURL *track = [audioList URLForSequence:sound];
             if (track) pair = [NSArray arrayWithObjects:url, track, nil];
-            if (!head && videoList.ended && sequence == videoList.sequence+(long long)videoList.count-1)
-                @synchronized(self) { requestedLastSegment = YES; }
         }
         [playlistLock unlock];
         if (paired) {
@@ -462,6 +464,10 @@ static int bufferPair(void *context, TLWriteBytes writeBytes, void *destination,
             bytes += n;
             if (stopped) break;
         }
+    }
+    if (remaining > 0 && n == 0) {
+        @synchronized(self) { if (!stopped) failed = YES; }
+        TLImportantLog(@"Proxy truncated response missing=%lld bytes", remaining);
     }
     if (stream.variant && n >= 0) [http recycle:connections];
     TLLog(@"proxy %@ transfer bytes=%llu elapsed=%ldms", kind, sent, TLMillisSince(start));

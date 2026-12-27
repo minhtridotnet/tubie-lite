@@ -147,8 +147,8 @@ def video_without_clock(video, first, use_dts=False, delay=0):
 class VideoInfo(c.Structure):
     _fields_ = [(key, c.c_int) for key in (
         "legacy", "profile", "flags", "level", "width", "height", "cabac", "weighted_pred",
-        "weighted_bipred", "groups", "interlaced", "sps_id", "has_pps"
-    )]
+        "weighted_bipred", "groups", "interlaced", "sps_id", "has_pps", "allow_high"
+    )] + [("fps", c.c_double)]
 
 
 def check_profiles(transport, video, directory):
@@ -159,7 +159,7 @@ def check_profiles(transport, video, directory):
     ]
     transport.TLInspectMP4.argtypes = [read_at, c.c_void_p, c.POINTER(VideoInfo)]
 
-    def probe(data, expected, legacy=1):
+    def probe(data, expected, legacy=1, allow_high=0):
         source = io.BytesIO(data)
 
         @read
@@ -168,7 +168,7 @@ def check_profiles(transport, video, directory):
             c.memmove(target, part, len(part))
             return len(part)
 
-        info = VideoInfo(legacy=legacy)
+        info = VideoInfo(legacy=legacy, allow_high=allow_high)
         time = c.c_int64()
         status = transport.TLProbeVideoProfile(receive, None, c.byref(time), 0, None, None, c.byref(info))
         assert status == expected, (status, expected, bytes(info))
@@ -204,6 +204,15 @@ def check_profiles(transport, video, directory):
         assert getattr(probe(data, -12), key) == value
         assert getattr(probe(data, 1, legacy=0), key) == value
     assert probe(stream(first.replace(b"\x4d\x40", b"\x42\x00"), len(pes)+3), 1).profile == 66
+    # High Profile, 8-bit 4:2:0, 1280x720 with fixed 30 fps VUI timing.
+    high = bytes.fromhex("6764001face805005ba10000030001000003003c84")
+    picture = stream(first.replace(sps, high), len(pes)+8)
+    probe(picture, -12, legacy=0)
+    probe(picture, -12, legacy=1, allow_high=1)
+    info = probe(picture, 1, legacy=0, allow_high=1)
+    assert (info.profile, info.width, info.height, info.fps) == (100, 1280, 720, 30)
+    fast = high.replace(b"\x3c\x84", b"\x78\x84")
+    assert probe(stream(first.replace(sps, fast), len(pes)+8), 1, legacy=0, allow_high=1).fps == 60
     probe(stream(first.replace(pps, b"\x68\xce"), len(pes)+1), -21)
     probe(stream(first.replace(pps, b""), len(pes)+1), -21)
 
@@ -329,6 +338,9 @@ def run(library, directory):
     segment = transport.TLCombineSegment
     segment.argtypes = combine.argtypes + [c.POINTER(Continuity), c.c_int64, c.c_int]
     segment.restype = c.c_int
+    high_segment = transport.TLCombineForProfile
+    high_segment.argtypes = segment.argtypes + [c.c_int]
+    high_segment.restype = c.c_int
     transport.TLProbeVideo.argtypes = [callback, c.c_void_p, c.POINTER(c.c_int64), c.c_int]
     transport.TLProbeAudio.argtypes = [callback, c.c_void_p, c.c_int64]
 
@@ -344,7 +356,8 @@ def run(library, directory):
     libc.fread.argtypes = [c.c_void_p, c.c_size_t, c.c_size_t, c.c_void_p]
     libc.fread.restype = c.c_size_t
 
-    def mux(left, right, expected, probe=False, state=None, sequence=0, discontinuity=False, storage=None):
+    def mux(left, right, expected, probe=False, state=None, sequence=0, discontinuity=False, storage=None,
+            allow_high=False):
         inputs = [io.BytesIO(left), io.BytesIO(right)]
         output = io.BytesIO()
 
@@ -383,6 +396,8 @@ def run(library, directory):
                     assert bytes(state) == original and not length.value
             finally:
                 libc.fclose(file)
+        elif allow_high:
+            result = high_segment(read, 1, 2, write, None, None, sequence, discontinuity, 1)
         elif state is None:
             result = combine(read, 1, 2, callback() if probe else write, None)
         else:
@@ -523,6 +538,16 @@ def run(library, directory):
     mux(video, video, -11, True)
     sps = video.index(b"\x00\x00\x01\x67") + 4
     mux(video[:sps] + b"\x64" + video[sps+1:], audio, -12, True)
+    # Use a real High Profile stream to check that the opt-in muxer preserves its final AAC frame.
+    hd = directory / "hd.ts"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=1280x720:r=30",
+                    "-t", "2", "-c:v", "libx264", "-profile:v", "high", "-bf", "0", "-f", "mpegts", str(hd)],
+                   check=True)
+    hd_video = hd.read_bytes()
+    mux(hd_video, audio, -12)
+    hd_pair = mux(hd_video, audio, 1, allow_high=True)
+    assert extract_audio(hd_pair) == frames
+    check_packets(hd_pair)
     pes = video.index(b"\x00\x00\x01\xe0")
     mux(video[:pes+7] + b"\x00" + video[pes+8:], audio, -13, True)
     print("Transport probe, synchronization, continuity and decoding checks passed.")

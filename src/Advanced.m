@@ -4,10 +4,11 @@
 @protocol TLAdvancedPanel
 - (void)showPanel:(UIViewController *)panel;
 - (void)hidePanel:(UIViewController *)panel;
+- (void)positionMiniInView:(UIView *)view;
 @end
 
 enum { Overview, Uploads, Live, Quality, Repair, SkipFailures, MusicOnly, AudioOnly, AutoAudio };
-static const int heights[] = {0, 144, 240, 360};
+static const int heights[] = {0, 144, 240, 360, 480, 720};
 
 static NSString *label(int height) {
     return height ? [NSString stringWithFormat:@"%dp", height] : @"Auto";
@@ -64,6 +65,10 @@ static NSArray *clientList(NSInteger panel) {
     [super viewWillAppear:animated];
     [(id<TLAdvancedPanel>)[[UIApplication sharedApplication] delegate] showPanel:self];
     [self.tableView reloadData];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    [(id<TLAdvancedPanel>)[[UIApplication sharedApplication] delegate] positionMiniInView:scrollView];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -127,9 +132,16 @@ static NSArray *clientList(NSInteger panel) {
     return YES;
 }
 
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table {
+    return panel == Quality && TLHardwareTier() ? 2 : 1;
+}
+
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (clients) return [clients count];
-    if (panel == Quality) return 4;
+    if (panel == Quality) {
+        if (TLHardwareTier() && section == 0) return 2;
+        return TLQualityTier() ? 6 : 4;
+    }
     return panel == Repair ? 3 : TLArmv6() ? 8 : 7;
 }
 
@@ -139,7 +151,10 @@ static NSArray *clientList(NSInteger panel) {
 
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (clients) return @"Drag to change the order. The first client has priority.";
-    if (panel == Quality) return @"A fixed resolution requires an exact match.";
+    if (panel == Quality) {
+        if (TLHardwareTier() && section == 0) return @"HD supports up to 30 fps.";
+        return @"A fixed resolution requires an exact match.";
+    }
     if (panel == Repair) return @"Used last. Enter a server URL or a direct MP4 or HLS template with %id% and optional %height%. HTTPS is preferred. HTTP is used only when entered explicitly. Clear and save to disable.";
     return @"Music Only checks YouTube categories as results load. Audio Only skips video. Skip failed streams remembers the video, client and rendition until the next launch.";
 }
@@ -167,8 +182,15 @@ static NSString *settingsKey(NSInteger row) {
         cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
         cell.showsReorderControl = YES;
     } else if (panel == Quality) {
-        cell.textLabel.text = label(heights[path.row]);
-        if (heights[path.row] == TLResolution()) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+        if (TLHardwareTier() && path.section == 0) {
+            cell.textLabel.text = path.row ? @"HD" : @"Standard";
+            cell.detailTextLabel.text = path.row ? @"144p\u2013720p" : @"144p\u2013360p";
+            if ((TLQualityTier() != TLStandard) == (path.row != 0))
+                cell.accessoryType = UITableViewCellAccessoryCheckmark;
+        } else {
+            cell.textLabel.text = label(heights[path.row]);
+            if (heights[path.row] == TLResolution()) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+        }
     } else if (panel == Repair && path.row == 1) {
         if (!testID) {
             testID = [[UITextField alloc] initWithFrame:CGRectZero];
@@ -197,7 +219,8 @@ static NSString *settingsKey(NSInteger row) {
         cell.textLabel.text = [titles objectAtIndex:path.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (row == Uploads || row == Live) cell.detailTextLabel.text = [clientList(row) objectAtIndex:0];
-        if (row == Quality) cell.detailTextLabel.text = label(TLResolution());
+        if (row == Quality) cell.detailTextLabel.text = TLResolution() ? label(TLResolution()) :
+            TLQualityTier() ? @"HD \u00b7 Auto" : @"Standard \u00b7 Auto";
         if (row == Repair) cell.detailTextLabel.text = [[settings stringForKey:@"TubeRepairURL"] length] ? @"Set" : @"Off";
         if (row >= SkipFailures) {
             cell.accessoryType = UITableViewCellAccessoryNone;
@@ -223,6 +246,13 @@ static NSString *settingsKey(NSInteger row) {
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (panel == Quality) {
+        if (TLHardwareTier() && path.section == 0) {
+            NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+            [settings setBool:path.row != 0 forKey:@"HDPlayback"];
+            if (!path.row && [settings integerForKey:@"Resolution"] > 360) [settings removeObjectForKey:@"Resolution"];
+            [table reloadData];
+            return;
+        }
         [[NSUserDefaults standardUserDefaults] setInteger:heights[path.row] forKey:@"Resolution"];
         [self.navigationController popViewControllerAnimated:YES];
     } else if (panel == Repair && path.row == 2 && !test) {

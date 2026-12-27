@@ -24,6 +24,8 @@ typedef struct {
     int legacy, profile, flags, level, width, height;
     int cabac, weightedPred, weightedBipred, groups, interlaced;
     int spsID, hasPPS;
+    int allowHigh;
+    double fps;
 } TLVideoInfo;
 
 int TLVideoParameter(TLVideoInfo *info, const unsigned char *nal, size_t size);
@@ -52,6 +54,8 @@ int TLStageSegment(FILE *file, TLProduceSegment produce, void *context, TLContin
 
 int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
                      void *destination, TLContinuity *state, int64_t sequence, int discontinuity);
+int TLCombineForProfile(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
+                        void *destination, TLContinuity *state, int64_t sequence, int discontinuity, int allowHigh);
 // A null writer probes the first PES on each input. All timestamps use the 90 kHz clock.
 int TLCombine(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes, void *destination);
 const char *TLPairResult(int result);

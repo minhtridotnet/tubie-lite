@@ -69,7 +69,7 @@ int TLProbeDirect(TLStream *stream, TLJob *job, BOOL repair) {
     if (type != TLDirectMP4) return TLUnknownContainer;
     if (stream.directAudio) return TLInspectMP4(readAt, &reader, NULL);
     if (stream.inspect) {
-        TLVideoInfo info = {.legacy=stream.strictProfile};
+        TLVideoInfo info = {.legacy=stream.strictProfile, .allowHigh=stream.tier == TLHighHD};
         int status = TLInspectMP4(readAt, &reader, &info);
         status = TLApplyVideoInfo(stream, &info, status);
         if (status < 0) return status;

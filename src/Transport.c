@@ -13,7 +13,7 @@ typedef struct {
     int clockPID, hasClock;
     unsigned char clockPacket[Packet];
     int64_t time, decodeTime, lastClock;
-    int hasDTS, generatedClock;
+    int hasDTS, generatedClock, allowHigh;
     unsigned rate, remainder, frames;
     TLContinuity *diagnostic;
 } Track;
@@ -342,7 +342,7 @@ static int nextPacket(Track *track) {
         } else if (track->outputPID == VideoPID) {
             for (int i = start; i+4 < Packet; i++) {
                 if (!p[i] && !p[i+1] && p[i+2] == 1 && (p[i+3] & 31) == 7 &&
-                    p[i+4] != 66 && p[i+4] != 77) return TLBadProfile;
+                    p[i+4] != 66 && p[i+4] != 77 && !(track->allowHigh && p[i+4] == 100)) return TLBadProfile;
             }
         }
         return 1;
@@ -623,7 +623,7 @@ static int parameters(Track *track, TLVideoInfo *info) {
 
 int TLProbeVideoProfile(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio,
                         int *clockPID, const char **clockSource, TLVideoInfo *info) {
-    Track track = {.read=readBytes, .input=video, .outputPID=VideoPID};
+    Track track = {.read=readBytes, .input=video, .outputPID=VideoPID, .allowHigh=info && info->allowHigh};
     int result = prepareVideo(&track, requireAudio);
     if (result > 0) {
         *time = track.time;
@@ -684,7 +684,12 @@ int TLStageSegment(FILE *file, TLProduceSegment produce, void *context, TLContin
 
 int TLCombineSegment(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
                      void *destination, TLContinuity *state, int64_t sequence, int discontinuity) {
-    Track v = {.read=readBytes, .input=video, .outputPID=VideoPID, .diagnostic=state};
+    return TLCombineForProfile(readBytes, video, audio, writeBytes, destination, state, sequence, discontinuity, 0);
+}
+
+int TLCombineForProfile(TLReadBytes readBytes, void *video, void *audio, TLWriteBytes writeBytes,
+                        void *destination, TLContinuity *state, int64_t sequence, int discontinuity, int allowHigh) {
+    Track v = {.read=readBytes, .input=video, .outputPID=VideoPID, .diagnostic=state, .allowHigh=allowHigh};
     Track a = {.read=readBytes, .input=audio, .outputPID=AudioPID, .diagnostic=state};
     Output out = {.write=writeBytes, .destination=destination};
     int continuous = state && state->valid && !discontinuity && sequence > 0 && state->sequence == sequence-1;

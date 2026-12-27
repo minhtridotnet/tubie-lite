@@ -47,7 +47,7 @@ static int probeOnce(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOO
     if (http.status != 200 && http.status != 206) result = audio ? TLAudioHTTP : TLVideoHTTP;
     else if (audio) result = TLProbeAudio(readBytes, &reader, *time);
     else {
-        TLVideoInfo info = {.legacy=stream.strictProfile};
+        TLVideoInfo info = {.legacy=stream.strictProfile, .allowHigh=stream.tier == TLHighHD};
         result = TLProbeVideoProfile(readBytes, &reader, time, combined, &clockPID, &clockSource,
                                      stream.inspect ? &info : NULL);
         if (stream.inspect) result = TLApplyVideoInfo(stream, &info, result);
@@ -73,7 +73,7 @@ static int probe(NSURL *url, NSString *agent, TLJob *job, int64_t *time, BOOL au
 }
 
 int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWriteBytes writeBytes, void *destination,
-                   TLContinuity *state, int64_t sequence, BOOL discontinuity) {
+                   TLContinuity *state, int64_t sequence, BOOL discontinuity, BOOL allowHigh) {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *fields = [NSDictionary dictionaryWithObject:agent forKey:@"User-Agent"];
     state->packetError = NULL;
@@ -83,7 +83,7 @@ int TLTransferPair(NSArray *pair, NSString *agent, TLConnectionPool *pool, TLWri
     if (audio.status != 200) return TLAudioHTTP;
     int last = 0;
     SegmentReader v = {video, nil, 0, "unknown", &last, 0}, a = {audio, nil, 0, "unknown", &last, 1};
-    int result = TLCombineSegment(readBytes, &v, &a, writeBytes, destination, state, sequence, discontinuity);
+    int result = TLCombineForProfile(readBytes, &v, &a, writeBytes, destination, state, sequence, discontinuity, allowHigh);
     TLLog(@"HLS clocks sequence=%lld videoPTS=%lld videoDTS=%lld generatedPCR=%lld",
           (long long)sequence, (long long)state->firstVideoPTS, (long long)state->firstVideoDTS,
           (long long)state->firstGeneratedPCR);

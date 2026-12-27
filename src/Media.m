@@ -4,8 +4,10 @@
 #import "YouTube.h"
 #include <math.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 @implementation TLStream
+@synthesize tier;
 @synthesize url, audio, client, agent, format, variant, duration, expires, seconds, directAudio;
 @synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat, height, codecs, frameRate;
 @synthesize alternatives, videoList, audioList;
@@ -49,9 +51,46 @@ BOOL TLIsLiveRecording(TLJSON *json, BOOL hint) {
     return live ? [live boolValue] : hint;
 }
 
+NSString *TLHardwareModel(void) {
+    char machine[64] = {0};
+    size_t length = sizeof(machine)-1;
+    if (sysctlbyname("hw.machine", machine, &length, NULL, 0)) return @"";
+    return [NSString stringWithUTF8String:machine];
+}
+
+TLVideoTier TLDeviceTier(NSString *model) {
+    NSArray *parts = [model componentsSeparatedByString:@","];
+    if ([parts count] != 2) return TLStandard;
+    NSString *family = [parts objectAtIndex:0];
+    int first = 0;
+    if ([family hasPrefix:@"iPhone"]) first = 3;
+    else if ([family hasPrefix:@"iPad"]) first = 1;
+    else if ([family hasPrefix:@"iPod"]) first = 4;
+    else return TLStandard;
+    NSString *generation = [family substringFromIndex:[family hasPrefix:@"iPhone"] ? 6 : 4];
+    NSCharacterSet *invalid = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    if ([generation rangeOfCharacterFromSet:invalid].location != NSNotFound ||
+        [[parts lastObject] rangeOfCharacterFromSet:invalid].location != NSNotFound ||
+        [[parts lastObject] intValue] <= 0) return TLStandard;
+    int value = [generation intValue];
+    if (value < first) return TLStandard;
+    return value == first ? TLMainHD : TLHighHD;
+}
+
+TLVideoTier TLHardwareTier(void) {
+    static int device = -1;
+    if (device < 0) device = TLArmv6() ? TLStandard : TLDeviceTier(TLHardwareModel());
+    return (TLVideoTier)device;
+}
+
+TLVideoTier TLQualityTier(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"HDPlayback"] ? TLHardwareTier() : TLStandard;
+}
+
 int TLResolution(void) {
     int height = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"Resolution"];
-    return height == 144 || height == 240 || height == 360 ? height : 0;
+    if (height == 144 || height == 240 || height == 360) return height;
+    return TLQualityTier() && (height == 480 || height == 720) ? height : 0;
 }
 
 BOOL TLArmv6(void) {
@@ -157,7 +196,13 @@ int TLApplyVideoInfo(TLStream *stream, TLVideoInfo *info, int status) {
     }
     if (status < 0) return status;
     int height = MIN(info->width, info->height);
-    if (height < 144 || height > 360 || MAX(info->width, info->height) > 640 ||
+    BOOL hd = stream.tier != TLStandard;
+    if (info->profile == 100 && stream.tier != TLHighHD) return TLBadProfile;
+    if (hd && (info->level > (stream.tier == TLMainHD ? 31 : 41) || info->interlaced)) return TLBadProfile;
+    if (info->fps > 30 || stream.frameRate > 30) return TLQualityUnavailable;
+    if (info->fps > 0) stream.frameRate = info->fps;
+    if (height > 480 && stream.frameRate <= 0) return TLQualityUnavailable;
+    if (height < 144 || height > (hd ? 720 : 360) || MAX(info->width, info->height) > (hd ? 1280 : 640) ||
         (stream.requestedHeight && stream.requestedHeight != height)) return TLQualityUnavailable;
     if (stream.height && stream.height != height) {
         if (!stream.strictProfile) return TLBadVideo;
@@ -245,11 +290,12 @@ NSArray *TLDirectAudio(TLJSON *json) {
     return tracks;
 }
 
-static BOOL compatible(NSString *codecs, BOOL external) {
+static BOOL compatible(NSString *codecs, BOOL external, TLVideoTier tier) {
     BOOL video = NO, audio = external;
     for (NSString *part in [[codecs lowercaseString] componentsSeparatedByString:@","]) {
         NSString *codec = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if ([codec hasPrefix:@"avc1.42"] || [codec hasPrefix:@"avc1.4d"]) video = YES;
+        if ([codec hasPrefix:@"avc1.42"] || [codec hasPrefix:@"avc1.4d"] ||
+            (tier == TLHighHD && [codec hasPrefix:@"avc1.64"])) video = YES;
         else if ([codec isEqualToString:@"mp4a.40.2"] || [codec isEqualToString:@"mp4a.40.5"]) audio = YES;
         else return NO;
     }
@@ -293,7 +339,7 @@ NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL prefer
         if (![mime hasPrefix:@"video/mp4;"] || marker.location == NSNotFound) continue;
         NSString *codecs = [[mime substringFromIndex:NSMaxRange(marker)] stringByTrimmingCharactersInSet:
                             [NSCharacterSet characterSetWithCharactersInString:@"\" "]];
-        if (!compatible(codecs, NO)) continue;
+        if (!compatible(codecs, NO, TLStandard)) continue;
         int width = [[json string:[json field:@"width" in:f]] intValue];
         int height = [[json string:[json field:@"height" in:f]] intValue];
         reason = @"unsupported dimensions or frame rate";
@@ -365,7 +411,7 @@ static NSURL *resolve(NSString *path, NSURL *base) {
     return TLRepairRedirect(base, url) ? url : nil;
 }
 
-static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL audioOnly) {
+static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL audioOnly, TLVideoTier tier) {
     NSMutableArray *variants = [NSMutableArray array];
     NSMutableDictionary *audio = [NSMutableDictionary dictionary];
     NSMutableDictionary *ranks = [NSMutableDictionary dictionary];
@@ -403,15 +449,17 @@ static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL a
         TLLog(@"#EXT-X-STREAM-INF:BANDWIDTH=%@,RESOLUTION=%@,CODECS=\"%@\"", bandwidth ?: @"missing",
               resolution ?: @"missing", codecs ?: @"missing");
         if (group && ![ranks objectForKey:group]) continue;
-        BOOL probe = legacy && !sound && !compatible(codecs, NO);
+        BOOL probe = legacy && !sound && !compatible(codecs, NO, tier);
         BOOL separate = audioOnly && sound;
         if (!separate && [dimensions count] != 2) continue;
-        if (!separate && !compatible(codecs, sound != nil || probe) && !(legacy && ![codecs length])) continue;
+        if (!separate && !compatible(codecs, sound != nil || probe, tier) && !(legacy && ![codecs length])) continue;
         if ([resolution rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789x"] invertedSet]].location != NSNotFound) continue;
         int width = separate ? 0 : [[dimensions objectAtIndex:0] intValue];
         int rows = separate ? 0 : [[dimensions objectAtIndex:1] intValue];
         int height = MIN(width, rows);
-        if (!separate && (height < 144 || height > 360 || [[a objectForKey:@"FRAME-RATE"] doubleValue] > 30.1)) continue;
+        double fps = [[a objectForKey:@"FRAME-RATE"] doubleValue];
+        if (!separate && (height < 144 || height > (tier ? 720 : 360) || MAX(width, rows) > (tier ? 1280 : 640) ||
+                          !isfinite(fps) || fps > 30 || fps < 0)) continue;
         NSURL *url = resolve(line, base);
         if (!url) continue;
         TLStream *stream = [[[TLStream alloc] init] autorelease];
@@ -426,14 +474,16 @@ static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL a
         stream.rendition = [NSString stringWithFormat:@"HLS|%@|%@|%d|%d|%@", resolution, codecs ?: @"",
                             stream.bandwidth, sound != nil, [a objectForKey:@"FRAME-RATE"] ?: @""];
         stream.codecs = codecs;
-        stream.frameRate = [[a objectForKey:@"FRAME-RATE"] doubleValue];
+        stream.frameRate = fps;
+        stream.tier = tier;
         stream.format = separate ? @"HLS AAC" : [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
         stream.variant = [NSString stringWithFormat:@"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%@,CODECS=\"%@\"%@",
                           MAX(1, stream.bandwidth), resolution,
                           codecs ?: @"", sound ? @",AUDIO=\"audio\"" : @""];
         int score = (group ? [[ranks objectForKey:group] intValue] : 1) * 1000 + height;
         if ([codecs length] && [codecs rangeOfString:@"mp4a.40.2"].location != NSNotFound) score++;
-        if (legacy && sound && !audioOnly) score -= 5000;
+        if (tier && !audioOnly) score += height * 100;
+        else if (legacy && sound && !audioOnly) score -= 5000;
         NSUInteger index = 0;
         while (index < [variants count] && [[[variants objectAtIndex:index] objectForKey:@"score"] intValue] >= score) index++;
         [variants insertObject:[NSDictionary dictionaryWithObjectsAndKeys:stream, @"stream",
@@ -443,11 +493,15 @@ static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL a
 }
 
 NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
-    return parseVariants(master, base, legacy, NO);
+    return TLVariantsForTier(master, base, legacy, TLStandard);
+}
+
+NSArray *TLVariantsForTier(NSString *master, NSURL *base, BOOL legacy, TLVideoTier tier) {
+    return parseVariants(master, base, legacy, NO, tier);
 }
 
 NSArray *TLAudioVariants(NSString *master, NSURL *base) {
-    return parseVariants(master, base, YES, YES);
+    return parseVariants(master, base, YES, YES, TLStandard);
 }
 
 NSArray *TLPreferBaseline(NSArray *variants) {

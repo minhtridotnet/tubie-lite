@@ -2,7 +2,14 @@
 #import "JSON.h"
 #import "Playlist.h"
 
+typedef enum { TLStandard = 0, TLMainHD, TLHighHD } TLVideoTier;
+TLVideoTier TLDeviceTier(NSString *model);
+TLVideoTier TLHardwareTier(void);
+TLVideoTier TLQualityTier(void);
+NSString *TLHardwareModel(void);
+
 @interface TLStream : NSObject {
+    TLVideoTier tier;
     NSURL *url, *audio;
     NSString *client, *agent, *format, *variant, *duration;
     NSTimeInterval expires;
@@ -17,6 +24,7 @@
     NSArray *alternatives;
     TLPlaylist *videoList, *audioList;
 }
+@property(nonatomic,assign) TLVideoTier tier;
 @property(nonatomic,retain) NSURL *url, *audio;
 @property(nonatomic,assign) BOOL directAudio;
 @property(nonatomic,assign) double seconds;
@@ -61,6 +69,7 @@ BOOL TLTryRepair(TLPlaybackOutcome outcome, BOOL armv6, BOOL tried, BOOL configu
 BOOL TLRepairRedirect(NSURL *from, NSURL *to);
 NSArray *TLPreferBaseline(NSArray *variants);
 NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy);
+NSArray *TLVariantsForTier(NSString *master, NSURL *base, BOOL legacy, TLVideoTier tier);
 NSArray *TLAudioVariants(NSString *master, NSURL *base);
 enum { TLTrackH264 = 1, TLTrackAAC = 2 };
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length);

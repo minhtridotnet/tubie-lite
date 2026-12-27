@@ -398,6 +398,41 @@ static void checkAudioMode(void) {
     assert([[[third items] lastObject] intValue] == 99);
 }
 
+static void checkHD(void) {
+    assert(TLDeviceTier(@"iPhone2,1") == TLStandard && TLDeviceTier(@"iPod3,1") == TLStandard);
+    assert(TLDeviceTier(@"iPhone3,3") == TLMainHD && TLDeviceTier(@"iPad1,1") == TLMainHD);
+    assert(TLDeviceTier(@"iPod4,1") == TLMainHD && TLDeviceTier(@"iPod5,1") == TLHighHD);
+    assert(TLDeviceTier(@"iPhone4,1") == TLHighHD && TLDeviceTier(@"iPad2,1") == TLHighHD);
+    assert(TLDeviceTier(@"unknown") == TLStandard && TLDeviceTier(@"iPhone3,x") == TLStandard);
+    NSURL *base = [NSURL URLWithString:@"https://example.org/master.m3u8"];
+    NSString *master = @"#EXTM3U\n"
+        "#EXT-X-STREAM-INF:RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\"\nsd.m3u8\n"
+        "#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS=\"avc1.640028,mp4a.40.2\",FRAME-RATE=30\nhigh.m3u8\n"
+        "#EXT-X-STREAM-INF:RESOLUTION=854x480,CODECS=\"avc1.4d401f,mp4a.40.2\"\n480.m3u8\n"
+        "#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\",FRAME-RATE=60\nfast.m3u8\n";
+    assert([TLVariants(master, base, NO) count] == 1);
+    NSArray *main = TLVariantsForTier(master, base, YES, TLMainHD);
+    assert([main count] == 2 && [(TLStream *)[main objectAtIndex:0] height] == 480);
+    NSArray *high = TLVariantsForTier(master, base, YES, TLHighHD);
+    assert([high count] == 3 && [(TLStream *)[high objectAtIndex:0] height] == 720);
+    TLStream *stream = [high objectAtIndex:0];
+    TLVideoInfo info = {.profile=100, .level=40, .width=1280, .height=720};
+    assert(TLApplyVideoInfo(stream, &info, 1) == 1);
+    stream.frameRate = 0;
+    assert(TLApplyVideoInfo(stream, &info, 1) == TLQualityUnavailable);
+    info.fps = 30;
+    assert(TLApplyVideoInfo(stream, &info, 1) == 1);
+    info.fps = 60;
+    assert(TLApplyVideoInfo(stream, &info, 1) == TLQualityUnavailable);
+    info.fps = 30;
+    stream.tier = TLMainHD;
+    assert(TLApplyVideoInfo(stream, &info, 1) == TLBadProfile);
+    info.profile = 77;
+    assert(TLApplyVideoInfo(stream, &info, 1) == TLBadProfile);
+    info.level = 31;
+    assert(TLApplyVideoInfo(stream, &info, 1) == 1);
+}
+
 static void checkDetailMetadata(void) {
     NSDictionary *info = TLVideoDetails(parse(@"{\"videoPrimaryInfoRenderer\":{"
         "\"dateText\":{\"simpleText\":\"Oct 25, 2009\"},\"videoActions\":{\"likeButtonViewModel\":{"
@@ -417,6 +452,7 @@ int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     checkLog();
     checkDetailMetadata();
+    checkHD();
     checkAdvanced();
     checkPages();
     checkAudioMode();
@@ -561,6 +597,12 @@ int main(void) {
     assert([ordered lastObject] == selected);
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
     assert(TLSeekTime(57, 60, 30) - 57 == 3 && TLSeekTime(2, 60, -15) - 2 == -2);
+    double jump = 25;
+    for (int i = 0; i < 3; i++) jump = TLSeekTime(jump, 60, -10);
+    assert(jump == 0);
+    jump = 25;
+    for (int i = 0; i < 3; i++) jump = TLSeekTime(jump, 60, 3);
+    assert(jump == 34);
     assert(TLSeekTime(20, 60, -15) == 5 && TLSeekTime(0, 0, 10) < 0);
     unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,
                                 0x1b,0xe1,1,0xf0,0,0x0f,0xe1,2,0xf0,0};

@@ -31,14 +31,59 @@ static unsigned ue(Bits *b) {
     return (1u << zeros) - 1 + bits(b, zeros);
 }
 
+static int highProfile(Bits *b) {
+    // Only 8-bit 4:2:0 is supported. Skip optional scaling matrices with bounded reads.
+    if (ue(b) != 1 || ue(b) || ue(b)) return 0;
+    bits(b, 1);
+    if (bits(b, 1)) {
+        for (int i = 0; i < 8; i++) {
+            if (!bits(b, 1)) continue;
+            int last = 8, next = 8;
+            for (int j = 0; j < (i < 6 ? 16 : 64); j++) {
+                if (next) {
+                    unsigned code = ue(b);
+                    int delta = code & 1 ? (int)(code+1)/2 : -(int)code/2;
+                    next = (last + delta + 256) & 255;
+                }
+                if (next) last = next;
+            }
+        }
+    }
+    return !b->invalid;
+}
+
+static double frameRate(Bits *b) {
+    if (!bits(b, 1)) return 0;
+    if (bits(b, 1) && bits(b, 8) == 255) {
+        bits(b, 16);
+        bits(b, 16);
+    }
+    if (bits(b, 1)) bits(b, 1);
+    if (bits(b, 1)) {
+        bits(b, 4);
+        if (bits(b, 1)) bits(b, 24);
+    }
+    if (bits(b, 1)) {
+        ue(b);
+        ue(b);
+    }
+    if (!bits(b, 1)) return 0;
+    unsigned units = bits(b, 32), scale = bits(b, 32);
+    int fixed = bits(b, 1);
+    return !b->invalid && fixed && units ? scale / (2.0 * units) : 0;
+}
+
 static int sequence(Bits *b, TLVideoInfo *info) {
     info->profile = (int)bits(b, 8);
     info->flags = (int)bits(b, 8);
     info->level = (int)bits(b, 8);
     if (b->invalid) return TLNoParameters;
-    if (info->profile != 66 && info->profile != 77) return TLBadProfile;
+    if (info->profile != 66 && info->profile != 77 &&
+        !(info->profile == 100 && info->allowHigh && !info->legacy)) return TLBadProfile;
     info->spsID = (int)ue(b);
-    if (info->spsID > 31 || ue(b) > 12) return TLNoParameters;
+    if (info->spsID > 31) return TLNoParameters;
+    if (info->profile == 100 && !highProfile(b)) return TLBadProfile;
+    if (ue(b) > 12) return TLNoParameters;
     unsigned order = ue(b);
     if (!order) {
         if (ue(b) > 12) return TLNoParameters;
@@ -68,6 +113,7 @@ static int sequence(Bits *b, TLVideoInfo *info) {
         left+right >= width*8 || top+bottom >= height*8) return TLNoParameters;
     info->width = (int)(width*16 - (left+right)*2);
     info->height = (int)((height*16 - (top+bottom)*2) * (1+info->interlaced));
+    info->fps = frameRate(b);
     if (info->legacy && info->interlaced) return TLBadProfile;
     return 1;
 }

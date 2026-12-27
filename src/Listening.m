@@ -387,16 +387,18 @@ static int parseFrame(void *context, const void *bytes, int length) {
 - (void)run:(id)unused {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     double total = stream.directAudio ? stream.seconds : [list duration];
-    double start = offset;
-    sequence = [list sequenceForTime:&start];
-    int cursor = 0;
-    if (stream.directAudio) skipSeconds = start;
-    TLLog(@"audio start position=%.2f segment=%lld cache=%d", start, sequence, cache != nil);
-    if (!list.ended && list.count > 3) sequence += list.count - 3;
     [gate lock];
     duration = total;
-    offset = start;
+    if (total > 0 && offset >= total) offset = MAX(0, total-0.1);
+    double requested = offset;
     [gate unlock];
+    double start = requested;
+    sequence = [list sequenceForTime:&start];
+    int cursor = 0;
+    // Start at the closest segment, discarding only the frames before the requested time.
+    skipSeconds = stream.directAudio ? requested : MAX(0, requested-start);
+    TLLog(@"audio start position=%.2f segment=%.2f index=%lld cache=%d", requested, start, sequence, cache != nil);
+    if (!list.ended && list.count > 3) sequence += list.count - 3;
     error = AudioFileStreamOpen(self, property, received,
                                 stream.directAudio ? kAudioFileM4AType : kAudioFileAAC_ADTSType, &parser);
     NSDictionary *fields = [NSDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
@@ -477,7 +479,21 @@ static int parseFrame(void *context, const void *bytes, int length) {
     }
     [gate lock];
     if (!started && !error) error = TLBadAudio;
-    while (!stopped && !error && freeCount < 3) [gate wait];
+    while (!stopped && !error && paused) [gate wait];
+    if (!stopped && !error && queue) {
+        // A returned buffer can still be in the device's output pipeline.
+        [gate unlock];
+        OSStatus drain = AudioQueueStop(queue, FALSE);
+        [gate lock];
+        if (drain) error = drain;
+        UInt32 running = 1;
+        while (!stopped && !error && running) {
+            UInt32 length = sizeof(running);
+            error = AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &running, &length);
+            if (running && !error) [gate waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        TLLog(@"Audio drain duration=%.2f segment=%lld status=%ld", duration, sequence, (long)error);
+    }
     AudioQueueRef output = queue;
     queue = NULL;
     BOOL notify = !stopped;

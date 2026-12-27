@@ -6,7 +6,7 @@
     int listener, workers;
     BOOL stopped, failed, requestedLastSegment;
     NSString *prefix, *route;
-    BOOL finitePair, bufferSegments;
+    BOOL finiteVideo, bufferSegments;
     NSTimeInterval refreshed;
     TLStream *stream;
     NSLock *playlistLock;
