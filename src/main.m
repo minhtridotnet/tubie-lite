@@ -92,7 +92,7 @@ static NSArray *destinations(void) {
     UISearchBar *search;
     UIView *searchTitle, *playerPanel;
     UITableView *infoTable, *relatedTable;
-    BOOL changingLayout;
+    BOOL changingLayout, legacyPinned;
     BOOL commentsSheet, presentingComments;
     BOOL searchIncludesShorts;
     UIButton *play, *audioButton, *replayButton;
@@ -163,6 +163,13 @@ static TLApp *app(void) {
 
 static BOOL pad(void) {
     return UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad;
+}
+
+static NSUncaughtExceptionHandler *previousExceptionHandler;
+
+static void logUncaughtException(NSException *exception) {
+    TLImportantLog(@"Uncaught exception %@ main=%d", TLExceptionSummary(exception), [NSThread isMainThread]);
+    if (previousExceptionHandler) previousExceptionHandler(exception);
 }
 
 static void logDevice(void) {
@@ -460,6 +467,12 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (legacyPinned && playerPanel.superview == scrollView) {
+        CGRect panelFrame = playerPanel.frame;
+        panelFrame.origin.y = scrollView.contentOffset.y;
+        playerPanel.frame = panelFrame;
+        [scrollView bringSubviewToFront:playerPanel];
+    }
     [app() positionMiniInView:scrollView];
 }
 
@@ -759,6 +772,7 @@ static UIImage *tabImage(NSString *title) {
     player = nil;
     poster = nil;
     playerPanel = nil;
+    legacyPinned = NO;
     infoTable = relatedTable = nil;
     shade = nil;
     failureLabel = nil;
@@ -947,6 +961,16 @@ static UITextField *searchFieldInView(UIView *view) {
 - (void)updateDetailLayout:(CGSize)size {
     BOOL landscape = size.width > size.height;
     BOOL fixed = pad() ? landscape : !landscape;
+    // The legacy phone keeps a single table. Its header reserves the player area
+    // while the panel itself stays at the top of the visible scroll bounds.
+    if (![MPMoviePlayerController instancesRespondToSelector:@selector(view)]) {
+        if (legacyPinned != fixed) {
+            legacyPinned = fixed;
+            UIView *host = fixed ? (UIView *)self.tableView : self.tableView.tableHeaderView;
+            [host addSubview:playerPanel];
+        }
+        return;
+    }
     if (fixed == (infoTable != nil)) return;
     UITableView *outer = self.tableView;
     UITableView *previous = [self listTable];
@@ -1012,7 +1036,7 @@ static UITextField *searchFieldInView(UIView *view) {
     CGFloat height = MIN(width * 9/16, size.height);
     if (relatedTable) relatedTable.frame = CGRectMake(width, 0, 320, size.height);
     if (infoTable) infoTable.frame = CGRectMake(0, height, width, size.height-height);
-    playerPanel.frame = CGRectMake(0, 0, width, height);
+    playerPanel.frame = CGRectMake(0, legacyPinned ? self.tableView.contentOffset.y : 0, width, height);
     [player refreshInlineFrame:CGRectMake(0, 0, width, height)];
     poster.frame = CGRectMake(0, 0, width, height);
     shade.frame = poster.frame;
@@ -1050,6 +1074,7 @@ static UITextField *searchFieldInView(UIView *view) {
     }
     header.frame = CGRectMake(0, 0, width, height+12);
     details.tableHeaderView = header;
+    if (legacyPinned) [details bringSubviewToFront:playerPanel];
     changingLayout = NO;
 }
 
@@ -2194,6 +2219,8 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
+    previousExceptionHandler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(logUncaughtException);
     [defaults() registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
         [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval",
         [NSNumber numberWithBool:NO], @"ShowShortsInSearch",

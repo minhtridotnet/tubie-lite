@@ -46,8 +46,12 @@ enum {
 @implementation TLPlayerSurface
 - (id)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
+        // UIKit 3.1 can expose internal gesture classes without the public tap API.
+        if (![MPMoviePlayerController instancesRespondToSelector:@selector(view)]) return self;
         Class tapClass = NSClassFromString(@"UITapGestureRecognizer");
-        if (tapClass && [self respondsToSelector:@selector(addGestureRecognizer:)]) {
+        if (tapClass && [self respondsToSelector:@selector(addGestureRecognizer:)] &&
+            [tapClass instancesRespondToSelector:@selector(initWithTarget:action:)] &&
+            [tapClass instancesRespondToSelector:@selector(setNumberOfTouchesRequired:)]) {
             UITapGestureRecognizer *gesture = [[tapClass alloc] initWithTarget:self action:@selector(twoFingerTap:)];
             gesture.numberOfTouchesRequired = 2;
             [self addGestureRecognizer:gesture];
@@ -219,7 +223,8 @@ static BOOL activateAudio(void) {
 
 BOOL TLBackgroundSupported(void) {
     UIDevice *device = [UIDevice currentDevice];
-    return [device respondsToSelector:@selector(isMultitaskingSupported)] && [device isMultitaskingSupported];
+    return [device.systemVersion intValue] >= 4 &&
+           [device respondsToSelector:@selector(isMultitaskingSupported)] && [device isMultitaskingSupported];
 }
 
 BOOL TLBackgroundEnabled(void) {
@@ -417,7 +422,9 @@ static id nowPlayingCenter(void) {
     audioArt.clipsToBounds = YES;
     audioArt.image = image;
     [self addSubview:audioArt];
+    TLLog(@"Audio setup: building controls");
     [self buildControls];
+    TLLog(@"Audio setup: updating player state");
     [self stateChanged:nil];
     [listening startPaused:paused];
     TLImportantLog(@"audio only video=%@ client=%@ separate=%d", video, source.client, source.audioList != nil);
@@ -609,7 +616,7 @@ static NSError *playbackError(NSNotification *note) {
         return;
     }
     if ((!movie && !listening) || suspended || (note && note.object != movie)) return;
-    TLLog(@"player state=%ld", (long)movie.playbackState);
+    TLLog(@"player state=%ld", movie ? (long)movie.playbackState : (long)wantsPlayback);
     if (movie && ready && wantsPlayback && pendingPosition < 0 && movie.playbackState == MPMoviePlaybackStateStopped) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkStopped:) object:movie];
         [self performSelector:@selector(checkStopped:) withObject:movie afterDelay:0.5];
@@ -619,7 +626,7 @@ static NSError *playbackError(NSNotification *note) {
         buffering = NO;
         wantsPlayback = YES;
         [self markReady];
-    } else if (movie.playbackState == MPMoviePlaybackStatePaused && note) wantsPlayback = NO;
+    } else if (movie && movie.playbackState == MPMoviePlaybackStatePaused && note) wantsPlayback = NO;
     else if (movie && movie.playbackState == MPMoviePlaybackStateInterrupted) buffering = YES;
     [self updateIdleTimer];
     [delegate playbackStateChanged];

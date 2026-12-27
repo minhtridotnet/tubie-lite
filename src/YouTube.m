@@ -202,7 +202,10 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 }
 
 - (void)finish:(id)unused {
-    if (![self cancelled]) [delegate job:self finished:result];
+    if (![self cancelled]) {
+        TLLog(@"Main thread job callback action=%d", action);
+        [delegate job:self finished:result];
+    }
     [delegate release];
     delegate = nil;
 }

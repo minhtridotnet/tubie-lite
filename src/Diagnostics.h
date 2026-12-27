@@ -5,6 +5,7 @@ NSString *TLLogPath(void);
 NSString *TLReadLogPage(NSString *path, long long *before);
 void TLLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 void TLImportantLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+NSString *TLExceptionSummary(NSException *exception);
 enum { TLLogImportant, TLLogFull, TLLogOff };
 BOOL TLLogEnabled(BOOL important);
 BOOL TLClearLogs(NSString *path);

@@ -108,6 +108,21 @@ BOOL TLClearLogs(NSString *path) {
     }
 }
 
+NSString *TLExceptionSummary(NSException *exception) {
+    // Reasons may contain user data. Keep only the receiver and selector.
+    NSString *name = [exception name];
+    NSString *reason = [exception reason];
+    if (![reason length] || [reason rangeOfString:@"unrecognized selector"].location == NSNotFound ||
+        !([reason hasPrefix:@"-["] || [reason hasPrefix:@"+["])) return name;
+    NSRange end = [reason rangeOfString:@"]"];
+    if (end.location == NSNotFound || end.location > 120) return name;
+    NSString *method = [reason substringWithRange:NSMakeRange(2, end.location-2)];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ :"];
+    if ([method rangeOfCharacterFromSet:[allowed invertedSet]].location != NSNotFound) return name;
+    return [NSString stringWithFormat:@"%@ %@", name, [reason substringToIndex:end.location+1]];
+}
+
 BOOL TLLogEnabled(BOOL important) {
     NSInteger level = [[NSUserDefaults standardUserDefaults] integerForKey:@"LogLevel"];
     return level == TLLogFull || (important && level != TLLogOff);

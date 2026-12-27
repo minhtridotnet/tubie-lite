@@ -165,6 +165,11 @@ static void checkSearch(void) {
 }
 
 static void checkLog(void) {
+    NSException *missing = [NSException exceptionWithName:NSInvalidArgumentException
+        reason:@"-[TLPlayer setValue:]: unrecognized selector sent to instance 0x1234" userInfo:nil];
+    assert([TLExceptionSummary(missing) isEqualToString:@"NSInvalidArgumentException -[TLPlayer setValue:]"]);
+    NSException *other = [NSException exceptionWithName:NSRangeException reason:@"private text" userInfo:nil];
+    assert([TLExceptionSummary(other) isEqualToString:NSRangeException]);
     NSString *name = [[NSProcessInfo processInfo] globallyUniqueString];
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
     NSString *backup = [path stringByAppendingString:@".1"];
