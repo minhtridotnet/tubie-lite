@@ -36,73 +36,58 @@ enum {
 
 // A touch surface also works on iPhone OS 3.1, before gesture recognizers.
 @interface TLPlayerSurface : UIView {
-    CGPoint origin;
-    CGFloat initialDistance, lastDistance;
-    BOOL multiple, moved, nativeTap;
+    CGPoint origin, secondOrigin;
+    UITouch *firstFinger;
+    CGFloat initialDistance, pinchScale;
+    BOOL multiple, moved, waitingForRelease;
     NSTimeInterval touchStart;
 }
 @end
 
 @implementation TLPlayerSurface
-- (id)initWithFrame:(CGRect)frame {
-    if ((self = [super initWithFrame:frame])) {
-        // UIKit 3.1 can expose internal gesture classes without the public tap API.
-        if (![MPMoviePlayerController instancesRespondToSelector:@selector(view)]) return self;
-        Class tapClass = NSClassFromString(@"UITapGestureRecognizer");
-        if (tapClass && [self respondsToSelector:@selector(addGestureRecognizer:)] &&
-            [tapClass instancesRespondToSelector:@selector(initWithTarget:action:)] &&
-            [tapClass instancesRespondToSelector:@selector(setNumberOfTouchesRequired:)]) {
-            UITapGestureRecognizer *gesture = [[tapClass alloc] initWithTarget:self action:@selector(twoFingerTap:)];
-            gesture.numberOfTouchesRequired = 2;
-            [self addGestureRecognizer:gesture];
-            [gesture release];
-            nativeTap = YES;
-        }
-    }
-    return self;
-}
-
-- (void)twoFingerTap:(id)gesture {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    multiple = YES;
-    initialDistance = 0;
-    [(TLPlayer *)self.superview togglePlay];
-}
-
-- (CGFloat)distance:(UIEvent *)event {
-    NSArray *touches = [[event touchesForView:self] allObjects];
-    if ([touches count] != 2) return 0;
-    CGPoint a = [[touches objectAtIndex:0] locationInView:self];
-    CGPoint b = [[touches objectAtIndex:1] locationInView:self];
-    return hypotf(a.x-b.x, a.y-b.y);
-}
-
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    if ([[event touchesForView:self] count] > 1) {
-        multiple = YES;
-        if ([[event touchesForView:self] count] != 2) moved = YES;
-        if ([touches count] == 2) touchStart = [[touches anyObject] timestamp];
-        initialDistance = lastDistance = [self distance:event];
-    } else {
-        multiple = moved = NO;
+    NSSet *all = [event touchesForView:self];
+    if ([all count] == 1) {
+        multiple = moved = waitingForRelease = NO;
         touchStart = [[touches anyObject] timestamp];
         origin = [[touches anyObject] locationInView:self];
+        return;
     }
+    if (multiple || [all count] != 2) {
+        multiple = moved = YES;
+        initialDistance = 0;
+        waitingForRelease = NO;
+        return;
+    }
+    multiple = YES;
+    pinchScale = 1;
+    NSArray *pair = [all allObjects];
+    firstFinger = [pair objectAtIndex:0];
+    origin = [firstFinger locationInView:self];
+    secondOrigin = [[pair objectAtIndex:1] locationInView:self];
+    initialDistance = hypotf(origin.x-secondOrigin.x, origin.y-secondOrigin.y);
+    if ([touches count] == 2) touchStart = [firstFinger timestamp];
+}
+
+- (void)trackTouches:(NSSet *)touches event:(UIEvent *)event {
+    for (UITouch *touch in touches) {
+        CGPoint point = [touch locationInView:self];
+        CGPoint start = multiple && touch != firstFinger ? secondOrigin : origin;
+        if (hypotf(point.x-start.x, point.y-start.y) > (multiple ? 8 : 12)) moved = YES;
+    }
+    if (!multiple || initialDistance <= 0 || pinchScale != 1) return;
+    NSArray *pair = [[event touchesForView:self] allObjects];
+    if ([pair count] != 2) return;
+    CGPoint a = [[pair objectAtIndex:0] locationInView:self];
+    CGPoint b = [[pair objectAtIndex:1] locationInView:self];
+    CGFloat scale = hypotf(a.x-b.x, a.y-b.y) / initialDistance;
+    // Once a pinch crosses its threshold, releasing either finger commits it.
+    if (scale >= 1.18 || scale <= 0.85) pinchScale = scale;
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
-    if (multiple) {
-        CGFloat distance = [self distance:event];
-        if (distance > 0) lastDistance = distance;
-        for (UITouch *touch in touches) {
-            CGPoint a = [touch locationInView:self], b = [touch previousLocationInView:self];
-            if (hypotf(a.x-b.x, a.y-b.y) > 18 || fabsf(lastDistance-initialDistance) > 18) moved = YES;
-        }
-        return;
-    }
-    CGPoint point = [[touches anyObject] locationInView:self];
-    if (hypotf(point.x-origin.x, point.y-origin.y) > 12) moved = YES;
+    [self trackTouches:touches event:event];
 }
 
 - (void)singleTap {
@@ -112,15 +97,22 @@ enum {
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     TLPlayer *player = (TLPlayer *)self.superview;
     if (multiple) {
-        CGFloat distance = [self distance:event];
-        if (distance > 0) lastDistance = distance;
+        [self trackTouches:touches event:event];
         if (initialDistance > 0) {
-            CGFloat scale = lastDistance/initialDistance;
-            if (scale >= 1.18 || scale <= 0.85) [player pinchScale:scale];
-            else if (!nativeTap && !moved && fabsf(lastDistance-initialDistance) < 18 &&
-                     [[touches anyObject] timestamp]-touchStart <= 0.45) [player togglePlay];
+            initialDistance = 0;
+            if (pinchScale != 1) {
+                [player pinchScale:pinchScale];
+                return;
+            }
+            waitingForRelease = YES;
+            if ([touches count] == 1) return;
         }
-        initialDistance = 0;
+        if (!waitingForRelease) return;
+        waitingForRelease = NO;
+        for (UITouch *touch in touches) {
+            if (touch.timestamp - touchStart > 0.28) moved = YES;
+        }
+        if (!moved) [player togglePlay];
         return;
     }
     if (moved) return;
@@ -138,6 +130,7 @@ enum {
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     initialDistance = 0;
+    waitingForRelease = NO;
     moved = YES;
 }
 

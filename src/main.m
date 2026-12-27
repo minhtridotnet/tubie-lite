@@ -5,6 +5,7 @@
 #import "Transport.h"
 #import "LogViewer.h"
 #import "Advanced.h"
+#import <QuartzCore/QuartzCore.h>
 #include <sys/sysctl.h>
 #include <math.h>
 
@@ -76,7 +77,7 @@ static NSArray *destinations(void) {
 }
 
 @class TLGridCell;
-@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate, UIAlertViewDelegate> {
+@interface TLPage : UITableViewController <TLJobDelegate, TLPlayerDelegate, UISearchBarDelegate, UIAlertViewDelegate, UIActionSheetDelegate> {
     Page page;
     NSString *input, *token, *query;
     NSMutableDictionary *video;
@@ -106,7 +107,7 @@ static NSArray *destinations(void) {
     UILabel *message;
     UIButton *retryButton;
     UILabel *titleLabel, *subtitleLabel, *descriptionLabel;
-    UIPopoverController *popover;
+    UIActionSheet *actionSheet;
     UIView *actionOverlay;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
     BOOL loop, replay, offerAudio, audioMode, reusedAudio, audioRetried;
@@ -208,6 +209,7 @@ static UIImage *tabImage(NSString *title) {
 - (void)layoutSearch;
 - (UITableView *)listTable;
 - (void)dismissActions;
+- (void)performAction:(NSInteger)index;
 - (void)openComments;
 - (void)clearImages;
 - (void)resolve;
@@ -352,8 +354,7 @@ static UIImage *tabImage(NSString *title) {
     [playback release];
     [player stop];
     [player release];
-    [popover release];
-    [actionOverlay removeFromSuperview];
+    [self dismissActions];
     [super dealloc];
 }
 
@@ -1123,6 +1124,78 @@ static UITextField *searchFieldInView(UIView *view) {
     presentingComments = NO;
 }
 
+// Tubie's playback settings use the system sheet before iOS 7.
+static UIImage *playbackButtonImage(void) {
+    static UIImage *image;
+    if (image) return image;
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(25, 42), NO, 0);
+    CGRect rect = CGRectMake(0.5, 0.5, 24, 41);
+    UIBezierPath *outline = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:5];
+    [outline addClip];
+    CGFloat colors[] = {0.46, 0.57, 0.72, 1, 0.22, 0.34, 0.52, 1};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, colors, NULL, 2);
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    CGContextDrawLinearGradient(context, gradient, rect.origin, CGPointMake(0.5, 41.5), 0);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(space);
+    [[UIColor colorWithWhite:1 alpha:0.25] setFill];
+    UIRectFill(CGRectMake(0, 0, 25, 42*0.46));
+    [[UIColor colorWithWhite:0 alpha:0.55] setStroke];
+    outline.lineWidth = 1;
+    [outline stroke];
+    image = [[UIGraphicsGetImageFromCurrentImageContext() stretchableImageWithLeftCapWidth:12 topCapHeight:21] retain];
+    UIGraphicsEndImageContext();
+    return image;
+}
+
+- (void)showPadActions:(NSArray *)titles {
+    UIView *host = self.navigationController.view;
+    UIButton *overlay = [UIButton buttonWithType:UIButtonTypeCustom];
+    actionOverlay = overlay;
+    overlay.frame = host.bounds;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    [overlay addTarget:self action:@selector(dismissActions) forControlEvents:UIControlEventTouchUpInside];
+    [host addSubview:overlay];
+
+    CGSize size = overlay.bounds.size;
+    CGFloat width = MIN(460, size.width-20);
+    CGFloat height = MIN(size.height-80, 64+[titles count]*49);
+    CGRect frame = CGRectMake((size.width-width)/2, size.height-height-20, width, height);
+    UIScrollView *panel = [[[UIScrollView alloc] initWithFrame:frame] autorelease];
+    panel.backgroundColor = [UIColor colorWithWhite:0.28 alpha:1];
+    panel.layer.cornerRadius = 9;
+    panel.layer.borderWidth = 1;
+    panel.layer.borderColor = [UIColor colorWithWhite:0.75 alpha:1].CGColor;
+    panel.contentSize = CGSizeMake(width, 54+[titles count]*49);
+    [overlay addSubview:panel];
+
+    UILabel *heading = [[[UILabel alloc] initWithFrame:CGRectMake(12, 10, width-24, 32)] autorelease];
+    heading.text = @"Playback settings";
+    heading.font = [UIFont boldSystemFontOfSize:18];
+    heading.textAlignment = UITextAlignmentCenter;
+    heading.textColor = [UIColor whiteColor];
+    heading.backgroundColor = [UIColor clearColor];
+    heading.shadowColor = [UIColor blackColor];
+    heading.shadowOffset = CGSizeMake(0, -1);
+    [panel addSubview:heading];
+
+    for (NSUInteger i = 0; i < [titles count]; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.frame = CGRectMake(9, 48+i*49, width-18, 42);
+        button.tag = i;
+        button.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+        button.titleLabel.shadowColor = [UIColor colorWithWhite:0 alpha:0.65];
+        button.titleLabel.shadowOffset = CGSizeMake(0, -1);
+        [button setTitle:[titles objectAtIndex:i] forState:UIControlStateNormal];
+        [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [button setBackgroundImage:playbackButtonImage() forState:UIControlStateNormal];
+        [button addTarget:self action:@selector(actionPressed:) forControlEvents:UIControlEventTouchUpInside];
+        [panel addSubview:button];
+    }
+}
+
 - (void)actions {
     NSMutableArray *titles = [NSMutableArray arrayWithObjects:@"Watch Later", @"Subscribe", @"Stats for Nerds", @"Loop", nil];
     NSMutableIndexSet *selected = [NSMutableIndexSet indexSet];
@@ -1133,57 +1206,48 @@ static UITextField *searchFieldInView(UIView *view) {
     if ([MPMoviePlayerController instancesRespondToSelector:@selector(view)])
         [titles addObject:audioMode ? @"Switch to Video" : @"Switch to Audio Only"];
     [self dismissActions];
-    if (!pad()) [titles addObject:@"Cancel"];
-    UIView *host = self.navigationController.view;
-    CGFloat width = pad() ? 280 : MIN(460, host.bounds.size.width-20);
-    CGFloat height = 15 + [titles count]*49;
-    UIScrollView *panel = [[[UIScrollView alloc] initWithFrame:CGRectMake(0, 0, width, height)] autorelease];
-    panel.backgroundColor = [UIColor colorWithWhite:0.28 alpha:1];
-    panel.contentSize = CGSizeMake(width, height);
     for (NSUInteger i = 0; i < [titles count]; i++) {
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-        button.frame = CGRectMake(9, 10+i*49, width-18, 42);
-        button.tag = i;
-        NSString *title = [titles objectAtIndex:i];
-        if ([selected containsIndex:i]) title = [title stringByAppendingString:@" \u2713"];
-        [button setTitle:title forState:UIControlStateNormal];
-        [button addTarget:self action:@selector(actionPressed:) forControlEvents:UIControlEventTouchUpInside];
-        [panel addSubview:button];
+        if ([selected containsIndex:i]) {
+            NSString *title = [[titles objectAtIndex:i] stringByAppendingString:@" \u2713"];
+            [titles replaceObjectAtIndex:i withObject:title];
+        }
     }
-    if (pad()) {
-        [popover release];
-        UIViewController *content = [[[UIViewController alloc] init] autorelease];
-        content.view = panel;
-        popover = [[UIPopoverController alloc] initWithContentViewController:content];
-        popover.popoverContentSize = panel.bounds.size;
-        [popover presentPopoverFromBarButtonItem:self.navigationItem.rightBarButtonItem
-               permittedArrowDirections:UIPopoverArrowDirectionAny animated:YES];
-    } else {
-        UIButton *overlay = [UIButton buttonWithType:UIButtonTypeCustom];
-        actionOverlay = overlay;
-        overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
-        overlay.frame = host.bounds;
-        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [overlay addTarget:self action:@selector(dismissActions) forControlEvents:UIControlEventTouchUpInside];
-        [host addSubview:overlay];
-        CGFloat visibleHeight = MIN(height, host.bounds.size.height-24);
-        panel.frame = CGRectMake((host.bounds.size.width-width)/2, host.bounds.size.height-visibleHeight-10,
-                                 width, visibleHeight);
-        panel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
-                                 UIViewAutoresizingFlexibleTopMargin;
-        [overlay addSubview:panel];
+    if (pad() && [[[UIDevice currentDevice] systemVersion] integerValue] >= 7) {
+        [titles addObject:@"Cancel"];
+        [self showPadActions:titles];
+        return;
     }
+    actionSheet = [[UIActionSheet alloc] initWithTitle:pad() ? @"Playback settings" : nil
+        delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil];
+    for (NSString *title in titles) [actionSheet addButtonWithTitle:title];
+    actionSheet.cancelButtonIndex = [actionSheet addButtonWithTitle:@"Cancel"];
+    if (pad()) [actionSheet showFromBarButtonItem:self.navigationItem.rightBarButtonItem animated:YES];
+    else [actionSheet showInView:self.navigationController.view];
 }
 
 - (void)dismissActions {
-    [popover dismissPopoverAnimated:NO];
+    actionSheet.delegate = nil;
+    [actionSheet dismissWithClickedButtonIndex:actionSheet.cancelButtonIndex animated:NO];
+    [actionSheet release];
+    actionSheet = nil;
     [actionOverlay removeFromSuperview];
     actionOverlay = nil;
+}
+
+- (void)actionSheet:(UIActionSheet *)sheet didDismissWithButtonIndex:(NSInteger)index {
+    if (sheet != actionSheet) return;
+    actionSheet = nil;
+    [sheet autorelease];
+    if (index != sheet.cancelButtonIndex) [self performAction:index];
 }
 
 - (void)actionPressed:(UIButton *)button {
     NSInteger index = button.tag;
     [self dismissActions];
+    [self performAction:index];
+}
+
+- (void)performAction:(NSInteger)index {
     if (index == 0) save(Later, video, YES);
     else if (index == 1) {
         if ([[video objectForKey:@"channel"] length]) save(Channels, video, YES);
@@ -1300,7 +1364,7 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (void)moveToMini {
-    if (miniAudio || pausedForMini || !starting) return;
+    if (![defaults() boolForKey:@"MiniAudio"] || miniAudio || pausedForMini || !starting) return;
     double time = [player playbackPosition];
     BOOL paused = ![player playing];
     BOOL separate = prepared.audioList && prepared.audioFormat;
@@ -2224,6 +2288,7 @@ static UITextField *searchFieldInView(UIView *view) {
     [defaults() registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
         [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval",
         [NSNumber numberWithBool:NO], @"ShowShortsInSearch",
+        [NSNumber numberWithBool:NO], @"MiniAudio",
         [NSNumber numberWithBool:[MPMoviePlayerController instancesRespondToSelector:@selector(view)]], @"CustomFullscreen",
         [NSNumber numberWithBool:pad() && TLHardwareTier() != TLStandard], @"HDPlayback",
         [NSNumber numberWithBool:TLBackgroundSupported()], @"BackgroundPlayback", nil]];
