@@ -226,7 +226,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     if (![self cancelled]) {
         static NSString * const actions[] = {@"feed", @"search", @"shorts", @"suggest", @"detail",
-                                             @"comments", @"play", @"retry-hls", @"thumbnail", @"related", @"phone-poster", @"pad-poster", @"audio", @"repair", @"test-repair", @"music", @"audio-hls"};
+                                             @"comments", @"play", @"retry-hls", @"thumbnail", @"related", @"phone-poster", @"pad-poster", @"audio", @"repair", @"test-repair", @"music", @"audio-hls", @"grid-thumbnail"};
         TLLog(@"job action=%@ queue=%ldms", actions[action], TLMillisSince(queued));
         [TLHTTP setCurrentJob:self];
         result = [[self load] retain];
@@ -316,7 +316,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     if (action == TLRepair || action == TLTestRepair) return [self repair];
     if (action == TLVerifyMusic) return [self verifyMusic];
     if ([continuation length]) return [self loadContinuation];
-    if (action == TLThumbnail || action == TLPhonePoster || action == TLPadPoster) {
+    if (action == TLThumbnail || action == TLGridThumbnail || action == TLPhonePoster || action == TLPadPoster) {
         NSURL *url = action == TLThumbnail ? TLThumbnailURL(input) : TLPosterURL(input, action == TLPadPoster);
         NSData *image = [TLHTTP fetch:url headers:nil body:nil limit:action == TLThumbnail ? 64*1024 : 256*1024];
         if (!image) TLImportantLog(@"thumbnail failed video=%@", input);
@@ -377,18 +377,20 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     }
     if (action == TLDetail) {
         TLJSON *j = call(@"next", [@"\"videoId\":" stringByAppendingString:quote(input)], Web, NULL);
+        if (!j) return nil;
+        NSMutableDictionary *detail = [NSMutableDictionary dictionaryWithDictionary:TLVideoDetails(j)];
         int info = [j find:@"videoSecondaryInfoRenderer" in:1];
         int description = [j field:@"description" in:info];
         if (!description) description = [j field:@"attributedDescription" in:info];
         int owner = [j field:@"owner" in:info];
         NSString *channel = [j string:[j find:@"browseId" in:owner]] ?: @"";
         NSString *author = [j text:[j find:@"title" in:owner]];
-        NSString *title = [j text:[j field:@"title" in:[j find:@"videoPrimaryInfoRenderer" in:1]]];
-        if (!j) return nil;
-        return [NSDictionary dictionaryWithObjectsAndKeys:[j text:description] ?: @"", @"description",
-                title ?: @"", @"title", author ?: @"", @"author", channel, @"channel",
-                commentToken(j, 1) ?: @"", @"comments",
-                TLReadVideoPage(j, [j find:@"secondaryResults" in:1], TLAllVideos, nil), @"related", nil];
+        [detail setObject:[j text:description] ?: @"" forKey:@"description"];
+        [detail setObject:author ?: @"" forKey:@"author"];
+        [detail setObject:channel forKey:@"channel"];
+        [detail setObject:commentToken(j, 1) ?: @"" forKey:@"comments"];
+        [detail setObject:TLReadVideoPage(j, [j find:@"secondaryResults" in:1], TLAllVideos, nil) forKey:@"related"];
+        return detail;
     }
     return [self resolve];
 }

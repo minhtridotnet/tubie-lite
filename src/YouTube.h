@@ -1,7 +1,7 @@
 #import "Media.h"
 
 typedef enum {
-    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster, TLAudio, TLRepair, TLTestRepair, TLVerifyMusic, TLAudioHLS
+    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster, TLAudio, TLRepair, TLTestRepair, TLVerifyMusic, TLAudioHLS, TLGridThumbnail
 } TLAction;
 
 @class TLJob;
@@ -44,6 +44,7 @@ typedef enum {
 NSString *TLCategory(TLJSON *json, int node);
 NSString *TLDuration(NSString *seconds);
 NSString *TLVideoSubtitle(NSDictionary *video);
+NSDictionary *TLVideoDetails(TLJSON *json);
 NSArray *TLReadComments(TLJSON *json);
 NSArray *TLRecentSearches(NSArray *previous, NSString *term);
 BOOL TLVideoID(NSString *value);

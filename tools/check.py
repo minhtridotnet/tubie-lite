@@ -46,6 +46,7 @@ for tab in ("Home", "Subscriptions", "Shorts", "Search", "Library"):
     icons["Tab" + tab + "@2x"] = 60
 for name, size in icons.items():
     assert check_png(name, (size, size)) == 4, name
+check_png("PlaceholderWide", (320, 180))
 placeholder = (resources / "Placeholder.png").read_bytes()
 assert placeholder[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">II", placeholder, 16) == (120, 90)
 for key in ("UILaunchImages", "UILaunchImages~ipad"):

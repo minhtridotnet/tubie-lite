@@ -398,9 +398,25 @@ static void checkAudioMode(void) {
     assert([[[third items] lastObject] intValue] == 99);
 }
 
+static void checkDetailMetadata(void) {
+    NSDictionary *info = TLVideoDetails(parse(@"{\"videoPrimaryInfoRenderer\":{"
+        "\"dateText\":{\"simpleText\":\"Oct 25, 2009\"},\"videoActions\":{\"likeButtonViewModel\":{"
+        "\"buttonViewModel\":{\"title\":\"12K\"}}}}}"));
+    assert([[info objectForKey:@"date"] isEqualToString:@"Oct 25, 2009"]);
+    assert([[info objectForKey:@"likes"] isEqualToString:@"12K likes"]);
+    info = TLVideoDetails(parse(@"{\"videoPrimaryInfoRenderer\":{\"relativeDateText\":{\"runs\":[{\"text\":\"Yesterday\"}]},"
+        "\"videoActions\":{\"toggleButtonRenderer\":{\"defaultText\":{\"simpleText\":\"1\"}}}}}"));
+    assert([[info objectForKey:@"date"] isEqualToString:@"Yesterday"]);
+    assert([[info objectForKey:@"likes"] isEqualToString:@"1 like"]);
+    info = TLVideoDetails(parse(@"{\"videoPrimaryInfoRenderer\":{\"videoActions\":{\"likeButtonViewModel\":{"
+        "\"buttonViewModel\":{\"title\":\"Like\"}}}}}"));
+    assert(![info objectForKey:@"likes"] && ![info objectForKey:@"date"]);
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     checkLog();
+    checkDetailMetadata();
     checkAdvanced();
     checkPages();
     checkAudioMode();
@@ -544,6 +560,7 @@ int main(void) {
     assert([ordered objectAtIndex:0] == same && [ordered objectAtIndex:1] == one);
     assert([ordered lastObject] == selected);
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
+    assert(TLSeekTime(57, 60, 30) - 57 == 3 && TLSeekTime(2, 60, -15) - 2 == -2);
     assert(TLSeekTime(20, 60, -15) == 5 && TLSeekTime(0, 0, 10) < 0);
     unsigned char packet[188] = {0x47,0x41,0,0x10,0,2,0xb0,23,0,1,0xc1,0,0,0xe1,1,0xf0,0,
                                 0x1b,0xe1,1,0xf0,0,0x0f,0xe1,2,0xf0,0};
@@ -583,6 +600,8 @@ int main(void) {
     assert(recording.count == 12 && [recording duration] == 60);
     seconds = 17.5;
     assert([recording sequenceForTime:&seconds] == 53 && seconds == 15);
+    seconds = 35;
+    assert([recording sequenceForTime:&seconds] == 57 && seconds == 35);
     seconds = 60;
     assert([recording sequenceForTime:&seconds] == 61 && seconds == 55);
     assert(!parsePlaylist(@"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\n1.ts", base));

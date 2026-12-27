@@ -40,6 +40,15 @@ static void save(NSString *key, NSDictionary *item, BOOL toggle) {
     [defaults() setObject:items forKey:key];
 }
 
+static UIImage *gridPlaceholder(void) {
+    static UIImage *image;
+    if (!image) {
+        NSString *path = [[NSBundle mainBundle] pathForResource:@"PlaceholderWide" ofType:@"png"];
+        if (path) image = [[UIImage alloc] initWithContentsOfFile:path];
+    }
+    return image;
+}
+
 static void alert(NSString *message) {
     UIAlertView *view = [[[UIAlertView alloc] initWithTitle:@"Tubie Lite" message:message delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
     [view show];
@@ -81,6 +90,9 @@ static NSArray *destinations(void) {
     TLPlayer *player;
     UIImageView *poster;
     UISearchBar *search;
+    UIView *searchTitle, *playerPanel;
+    UITableView *infoTable, *relatedTable;
+    BOOL commentsSheet, presentingComments;
     BOOL searchIncludesShorts;
     UIButton *play, *audioButton, *replayButton;
     TLStream *prepared, *videoBackup;
@@ -94,8 +106,10 @@ static NSArray *destinations(void) {
     UIButton *retryButton;
     UILabel *titleLabel, *subtitleLabel, *descriptionLabel;
     UIPopoverController *popover;
+    NSArray *actionTitles;
+    NSIndexSet *checkedActions;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
-    BOOL loop, replay, offerAudio, audioMode;
+    BOOL loop, replay, offerAudio, audioMode, reusedAudio, audioRetried;
     BOOL showingRecent, retried, hiddenPlayback;
 }
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value;
@@ -137,6 +151,7 @@ static NSArray *destinations(void) {
 - (BOOL)backgrounded;
 - (void)setCustomFullscreenActive:(BOOL)active;
 - (void)layoutStatusBar;
+- (void)handleRemote:(UIEventSubtype)command;
 - (UIView *)playerHost;
 @end
 
@@ -188,6 +203,10 @@ static UIImage *tabImage(NSString *title) {
 @interface TLPage ()
 - (void)buildDetail;
 - (void)layoutDetail;
+- (void)layoutSearch;
+- (UITableView *)listTable;
+- (UITableView *)actionTable;
+- (void)openComments;
 - (void)clearImages;
 - (void)resolve;
 - (void)thumbnail:(NSString *)key;
@@ -278,7 +297,8 @@ static UIImage *tabImage(NSString *title) {
 
 @implementation TLPage
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value {
-    if ((self = [super initWithStyle:kind == Settings || kind == About ? UITableViewStyleGrouped : UITableViewStylePlain])) {
+    BOOL grouped = kind == Settings || kind == About || kind == Library || kind == Interval;
+    if ((self = [super initWithStyle:grouped ? UITableViewStyleGrouped : UITableViewStylePlain])) {
         page = kind;
         musicOnly = [defaults() boolForKey:@"MusicOnly"];
         self.title = title;
@@ -329,14 +349,20 @@ static UIImage *tabImage(NSString *title) {
     [player stop];
     [player release];
     [popover release];
+    [actionTitles release];
+    [checkedActions release];
     [super dealloc];
+}
+
+- (UITableView *)listTable {
+    return relatedTable ?: self.tableView;
 }
 
 - (void)setItems:(NSArray *)list {
     [list retain];
     [items release];
     items = list;
-    if ([self isViewLoaded]) [self.tableView reloadData];
+    if ([self isViewLoaded]) [[self listTable] reloadData];
 }
 
 - (void)cancelRequest {
@@ -375,10 +401,10 @@ static UIImage *tabImage(NSString *title) {
         if (page != Detail) [self showStatus:@"Checking music categories\u2026" loading:YES retry:NO];
     } else [self setItems:[batch items]];
 
-    if (changingPage && page == Detail && [self.tableView numberOfRowsInSection:1]) {
-        [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:1]
+    if (changingPage && page == Detail && [[self listTable] numberOfRowsInSection:1]) {
+        [[self listTable] scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:1]
                               atScrollPosition:UITableViewScrollPositionTop animated:NO];
-    } else if (page != Detail) [self.tableView setContentOffset:CGPointZero animated:NO];
+    } else if (page != Detail) [[self listTable] setContentOffset:CGPointZero animated:NO];
 }
 
 - (void)loadNextPage {
@@ -396,7 +422,7 @@ static UIImage *tabImage(NSString *title) {
     loadingPage = YES;
     request = [[TLJob nextPage:action input:input continuation:currentPage.continuation
                     excluding:excluded delegate:self] retain];
-    [self.tableView reloadData];
+    [[self listTable] reloadData];
 }
 
 - (void)previousPage {
@@ -408,7 +434,7 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (NSUInteger)columns {
-    if (!pad() || page == Comments || [input isEqualToString:Channels] ||
+    if (!pad() || page == Detail || page == Comments || [input isEqualToString:Channels] ||
         ![[items lastObject] isKindOfClass:[NSDictionary class]]) return 1;
     return UIInterfaceOrientationIsLandscape(self.interfaceOrientation) ? 4 : 3;
 }
@@ -488,7 +514,7 @@ static UIImage *tabImage(NSString *title) {
     [super viewDidLoad];
     self.tableView.rowHeight = 72;
     if (page == Library) {
-        self.tableView.rowHeight = 48;
+        self.tableView.rowHeight = 44;
         [self setItems:[NSArray arrayWithObjects:History, Later, @"Settings", nil]];
     } else if (page == Settings) {
         self.tableView.rowHeight = 44;
@@ -518,12 +544,14 @@ static UIImage *tabImage(NSString *title) {
             [NSArray arrayWithObjects:@"Device", [NSString stringWithFormat:@"%@ - %@", hardwareModel(),
                                    TLSystemName([UIDevice currentDevice].systemVersion)], nil], nil]];
     } else if (page == Search) {
-        search = [[[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width - 16, 34)] autorelease];
-        search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        searchTitle = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
+        search = [[[UISearchBar alloc] initWithFrame:CGRectZero] autorelease];
+        [searchTitle addSubview:search];
         search.text = query;
         search.delegate = self;
         search.placeholder = @"Search YouTube";
-        self.navigationItem.titleView = search;
+        self.navigationItem.titleView = searchTitle;
+        [self layoutSearch];
         if (![query length]) [self showRecentSearches];
     } else if (page == Detail) {
         [self buildDetail];
@@ -571,6 +599,14 @@ static UIImage *tabImage(NSString *title) {
     return audioMode || TLBackgroundEnabled();
 }
 
+- (BOOL)loopEnabled {
+    return loop;
+}
+
+- (BOOL)isShort {
+    return [[video objectForKey:@"short"] boolValue];
+}
+
 - (BOOL)replaying {
     return replay;
 }
@@ -580,12 +616,12 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)togglePlayback {
-    if (replay) [self start];
+    if (replay && ![app() backgrounded]) [self start];
     else [player togglePlay];
 }
 
 - (NSString *)videoTitle {
-    return titleLabel.text ?: input;
+    return [video objectForKey:@"title"] ?: input;
 }
 
 - (NSString *)videoChannel {
@@ -603,8 +639,13 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (presentingComments) {
+        presentingComments = NO;
+        return;
+    }
     visible = YES;
-    [app() showPanel:self];
+    if (!commentsSheet) [app() showPanel:self];
+    if (search) [self layoutSearch];
     TLLog(@"screen appear page=%@", pageName(page));
     BOOL filter = [defaults() boolForKey:@"MusicOnly"];
     if (filter != musicOnly && (page == Browse || page == Search || page == Shorts || page == Detail)) {
@@ -627,7 +668,7 @@ static UIImage *tabImage(NSString *title) {
             self.navigationItem.rightBarButtonItem.enabled = [library(History) count] > 0;
         }
     }
-    else if (page == Settings) [self.tableView reloadData];
+    else if (page == Settings) [[self listTable] reloadData];
     else if (page == Search && ![search.text length]) [self showRecentSearches];
     else if (page == Search && [query length] && searchIncludesShorts != [defaults() boolForKey:@"ShowShortsInSearch"])
         [self load:TLSearch value:query];
@@ -641,14 +682,14 @@ static UIImage *tabImage(NSString *title) {
         if (hiddenPlayback) {
             hiddenPlayback = NO;
             if (replay && !loop) [app() endPage:self];
-            [self.tableView setContentOffset:CGPointZero animated:NO];
+            [[self listTable] setContentOffset:CGPointZero animated:NO];
         }
         if (!playback && !prepared && !starting && !unavailable && !replay) [self resolve];
     }
     [self loadIfNeeded];
-    if (items && page != Local) [self.tableView reloadData];
+    if (items && page != Local) [[self listTable] reloadData];
     if (page == Detail && !poster.image) poster.image = smallImage ?: placeholder();
-    if (page == Detail && !posterJob && poster.image.size.width <= 120) {
+    if (page == Detail && !posterJob && poster.image.size.width < (pad() ? 640 : 320)) {
         posterJob = [[TLJob start:pad() ? TLPadPoster : TLPhonePoster input:input delegate:self] retain];
         if (!smallImage) [self thumbnail:input];
     }
@@ -656,7 +697,8 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [app() showPanel:self];
+    if (!commentsSheet) [app() showPanel:self];
+    if (search) [self layoutSearch];
     [app() layoutStatusBar];
     if (!firstAppearance) {
         if (page == Detail && !starting && !playback && !playWhenReady) [self restorePoster];
@@ -668,6 +710,7 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    if (page == Detail && presentingComments) return;
     if ([player usingSystemFullscreen] && self.navigationController.topViewController == self &&
         (!self.tabBarController || self.tabBarController.selectedViewController == self.navigationController)) return;
     visible = NO;
@@ -700,6 +743,8 @@ static UIImage *tabImage(NSString *title) {
     [player release];
     player = nil;
     poster = nil;
+    playerPanel = nil;
+    infoTable = relatedTable = nil;
     shade = nil;
     failureLabel = nil;
     play = audioButton = replayButton = nil;
@@ -714,6 +759,7 @@ static UIImage *tabImage(NSString *title) {
         search.delegate = nil;
         self.navigationItem.titleView = nil;
         search = nil;
+        searchTitle = nil;
     }
 }
 
@@ -723,7 +769,7 @@ static UIImage *tabImage(NSString *title) {
     [images removeAllObjects];
     [imageOrder removeAllObjects];
     if ([self isViewLoaded]) {
-        for (UITableViewCell *cell in [self.tableView visibleCells]) {
+        for (UITableViewCell *cell in [[self listTable] visibleCells]) {
             if ([cell isKindOfClass:[TLGridCell class]]) [(TLGridCell *)cell clearThumbnails];
             else cell.imageView.image = nil;
         }
@@ -741,7 +787,7 @@ static UIImage *tabImage(NSString *title) {
         [self resetPages];
         [items release];
         items = nil;
-        if ([self isViewLoaded]) [self.tableView reloadData];
+        if ([self isViewLoaded]) [[self listTable] reloadData];
     }
     if (!starting && !hiddenPlayback) [super didReceiveMemoryWarning];
 }
@@ -763,6 +809,17 @@ static UITextField *searchFieldInView(UIView *view) {
         if (field) return field;
     }
     return nil;
+}
+
+- (void)layoutSearch {
+    UINavigationBar *bar = self.navigationController.navigationBar;
+    CGFloat width = bar.bounds.size.width;
+    CGFloat height = bar.bounds.size.height;
+    if (!width || !height) return;
+    BOOL compact = !pad() && height <= 32;
+    CGFloat box = compact ? 32 : 44;
+    searchTitle.frame = CGRectMake(0, 0, width-16, box);
+    search.frame = CGRectMake(0, compact ? -1 : 0, width-16, box);
 }
 
 - (void)searchBarTextDidBeginEditing:(UISearchBar *)bar {
@@ -808,16 +865,18 @@ static UITextField *searchFieldInView(UIView *view) {
     player = [[TLPlayer alloc] initWithFrame:CGRectMake(0, 0, 320, 180)];
     player.backgroundColor = [UIColor blackColor];
     player.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [header addSubview:player];
+    playerPanel = [[[UIView alloc] initWithFrame:player.frame] autorelease];
+    playerPanel.backgroundColor = [UIColor blackColor];
+    [playerPanel addSubview:player];
     poster = [[[UIImageView alloc] initWithFrame:player.frame] autorelease];
-    poster.contentMode = UIViewContentModeScaleAspectFill;
+    poster.contentMode = [self isShort] ? UIViewContentModeScaleAspectFit : UIViewContentModeScaleAspectFill;
     poster.clipsToBounds = YES;
     poster.image = smallImage ?: placeholder();
-    [header addSubview:poster];
+    [playerPanel addSubview:poster];
     shade = [[[UIView alloc] initWithFrame:poster.frame] autorelease];
     shade.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
     shade.userInteractionEnabled = NO;
-    [header addSubview:shade];
+    [playerPanel addSubview:shade];
     failureLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
     failureLabel.textAlignment = UITextAlignmentCenter;
     failureLabel.backgroundColor = [UIColor clearColor];
@@ -830,29 +889,30 @@ static UITextField *searchFieldInView(UIView *view) {
     play.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
                              UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
     [play addTarget:self action:@selector(start) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:play];
+    [playerPanel addSubview:play];
     replayButton = [UIButton buttonWithType:UIButtonTypeCustom];
     replayButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
     replayButton.accessibilityLabel = @"Replay";
     [replayButton setImage:TLPlaybackIcon(TLReplayIcon) forState:UIControlStateNormal];
     [replayButton addTarget:self action:@selector(start) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:replayButton];
+    [playerPanel addSubview:replayButton];
     audioButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
     [audioButton setTitle:@"Audio Only" forState:UIControlStateNormal];
     [audioButton addTarget:self action:@selector(startAudio) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:audioButton];
+    [playerPanel addSubview:audioButton];
     play.hidden = !prepared && !unavailable && !replay;
     [play setTitle:@"Play" forState:UIControlStateNormal];
     playSpinner = [[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge] autorelease];
     playSpinner.backgroundColor = [UIColor clearColor];
     playSpinner.opaque = NO;
-    [header addSubview:playSpinner];
+    [playerPanel addSubview:playSpinner];
     if (!prepared && !unavailable && !replay) [playSpinner startAnimating];
     titleLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
     titleLabel.numberOfLines = 0;
     titleLabel.font = [UIFont boldSystemFontOfSize:17];
     [header addSubview:titleLabel];
     subtitleLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+    subtitleLabel.numberOfLines = 0;
     subtitleLabel.font = [UIFont systemFontOfSize:14];
     subtitleLabel.textColor = [UIColor grayColor];
     [header addSubview:subtitleLabel];
@@ -860,16 +920,40 @@ static UITextField *searchFieldInView(UIView *view) {
     descriptionLabel.font = [UIFont systemFontOfSize:14];
     descriptionLabel.numberOfLines = 0;
     [header addSubview:descriptionLabel];
-    self.tableView.tableHeaderView = header;
+    if (pad()) {
+        self.tableView.scrollEnabled = NO;
+        self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+        [self.tableView addSubview:playerPanel];
+        infoTable = [[[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain] autorelease];
+        relatedTable = [[[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain] autorelease];
+        relatedTable.rowHeight = 84;
+        for (UITableView *table in [NSArray arrayWithObjects:infoTable, relatedTable, nil]) {
+            table.dataSource = self;
+            table.delegate = self;
+            [self.tableView addSubview:table];
+        }
+        infoTable.tableHeaderView = header;
+    } else {
+        [header addSubview:playerPanel];
+        self.tableView.tableHeaderView = header;
+    }
     self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithTitle:@"Actions"
         style:UIBarButtonItemStyleBordered target:self action:@selector(actions)] autorelease];
     [self updatePlayTitle];
 }
 
 - (void)layoutDetail {
-    UIView *header = self.tableView.tableHeaderView;
-    CGFloat width = self.tableView.bounds.size.width;
-    CGFloat height = MIN(width * 9/16, pad() ? 400 : 240);
+    UITableView *details = infoTable ?: self.tableView;
+    UIView *header = details.tableHeaderView;
+    CGSize size = self.tableView.bounds.size;
+    CGFloat width = size.width - (relatedTable ? 320 : 0);
+    CGFloat height = MIN(width * 9/16, size.height);
+    if (width <= 0 || height <= 0) return;
+    if (relatedTable) {
+        relatedTable.frame = CGRectMake(width, 0, 320, size.height);
+        infoTable.frame = CGRectMake(0, height, width, size.height-height);
+    }
+    playerPanel.frame = CGRectMake(0, 0, width, height);
     [player refreshInlineFrame:CGRectMake(0, 0, width, height)];
     poster.frame = CGRectMake(0, 0, width, height);
     shade.frame = poster.frame;
@@ -885,7 +969,15 @@ static UITextField *searchFieldInView(UIView *view) {
     audioButton.frame = CGRectMake(middle-9, y, 132, 44);
     playSpinner.center = CGPointMake(middle, height/2);
     titleLabel.text = [video objectForKey:@"title"] ?: input;
-    subtitleLabel.text = TLVideoSubtitle(video);
+    NSMutableArray *parts = [NSMutableArray array];
+    NSString *subtitle = TLVideoSubtitle(video);
+    if ([subtitle length]) [parts addObject:subtitle];
+    for (NSString *key in [NSArray arrayWithObjects:@"date", @"likes", nil]) {
+        NSString *value = [video objectForKey:key];
+        if ([value length]) [parts addObject:value];
+    }
+    subtitleLabel.text = [parts componentsJoinedByString:@" \u00b7 "];
+    if (infoTable) height = 0;
     descriptionLabel.text = [video objectForKey:@"description"];
     for (UILabel *label in [NSArray arrayWithObjects:titleLabel, subtitleLabel, descriptionLabel, nil]) {
         if (![label.text length]) {
@@ -898,14 +990,22 @@ static UITextField *searchFieldInView(UIView *view) {
         height += size.height;
     }
     header.frame = CGRectMake(0, 0, width, height+12);
-    self.tableView.tableHeaderView = header;
+    details.tableHeaderView = header;
+}
+
+- (void)willAnimateRotationToInterfaceOrientation:(UIInterfaceOrientation)orientation duration:(NSTimeInterval)duration {
+    [super willAnimateRotationToInterfaceOrientation:orientation duration:duration];
+    if (search) [self layoutSearch];
+    if (page == Detail) [self layoutDetail];
+    [app() layoutStatusBar];
 }
 
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)old {
+    if (search) [self layoutSearch];
     if (page == Detail) [self layoutDetail];
     [app() layoutStatusBar];
     [app() refreshPlayback];
-    if (page == Comments || page == Settings || page == About || pad()) [self.tableView reloadData];
+    if (page == Comments || page == Settings || page == About || page == Library || page == Interval || pad()) [[self listTable] reloadData];
     if (message && !message.hidden) [self showStatus:message.text loading:[spinner isAnimating] retry:!retryButton.hidden];
 }
 
@@ -917,45 +1017,67 @@ static UITextField *searchFieldInView(UIView *view) {
     return NO;
 }
 
+- (void)openComments {
+    TLPage *comments = [[[TLPage alloc] initWithPage:Comments title:@"Comments" value:token] autorelease];
+    if (!pad()) {
+        [app() open:comments];
+        return;
+    }
+    presentingComments = YES;
+    comments->commentsSheet = YES;
+    comments.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeComments)] autorelease];
+    UINavigationController *sheet = [[[UINavigationController alloc] initWithRootViewController:comments] autorelease];
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentModalViewController:sheet animated:YES];
+}
+
+- (void)closeComments {
+    [self dismissModalViewControllerAnimated:YES];
+    presentingComments = NO;
+}
+
 - (void)actions {
-    NSMutableArray *titles = [NSMutableArray arrayWithObjects:
-        [self containsItemIn:Later field:@"id"] ? @"Watch Later ?" : @"Watch Later",
-        [self containsItemIn:Channels field:@"channel"] ? @"Subscribe ?" : @"Subscribe",
-        [player statsVisible] ? @"Stats for Nerds ?" : @"Stats for Nerds",
-        loop ? @"Loop ?" : @"Loop", nil];
+    NSMutableArray *titles = [NSMutableArray arrayWithObjects:@"Watch Later", @"Subscribe", @"Stats for Nerds", @"Loop", nil];
+    NSMutableIndexSet *selected = [NSMutableIndexSet indexSet];
+    if ([self containsItemIn:Later field:@"id"]) [selected addIndex:0];
+    if ([self containsItemIn:Channels field:@"channel"]) [selected addIndex:1];
+    if ([player statsVisible]) [selected addIndex:2];
+    if (loop) [selected addIndex:3];
     if ([MPMoviePlayerController instancesRespondToSelector:@selector(view)])
         [titles addObject:audioMode ? @"Switch to Video" : @"Switch to Audio Only"];
     if (pad()) {
+        [actionTitles release];
+        actionTitles = [titles copy];
+        [checkedActions release];
+        checkedActions = [selected copy];
         if (!popover) {
-            UIViewController *content = [[[UIViewController alloc] init] autorelease];
-            content.view.backgroundColor = [UIColor whiteColor];
-            for (NSUInteger i = 0; i < [titles count]; i++) {
-                UIButton *button = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-                button.tag = i;
-                button.frame = CGRectMake(10, 10 + i*46, 220, 40);
-                [button addTarget:self action:@selector(popoverAction:) forControlEvents:UIControlEventTouchUpInside];
-                [content.view addSubview:button];
-            }
+            UITableViewController *content = [[[UITableViewController alloc] initWithStyle:UITableViewStylePlain] autorelease];
             popover = [[UIPopoverController alloc] initWithContentViewController:content];
-            popover.popoverContentSize = CGSizeMake(240, 16+46*[titles count]);
+            content.tableView.rowHeight = 44;
+            content.tableView.delegate = self;
+            content.tableView.dataSource = self;
+            popover.popoverContentSize = CGSizeMake(260, 44*[titles count]);
         }
-        for (UIButton *button in popover.contentViewController.view.subviews)
-            if ([button isKindOfClass:[UIButton class]])
-                [button setTitle:[titles objectAtIndex:button.tag] forState:UIControlStateNormal];
+        [self actionTable].scrollEnabled = NO;
+        [[self actionTable] reloadData];
         [popover presentPopoverFromBarButtonItem:self.navigationItem.rightBarButtonItem
                permittedArrowDirections:UIPopoverArrowDirectionAny animated:YES];
         return;
     }
     UIActionSheet *menu = [[[UIActionSheet alloc] initWithTitle:nil delegate:(id)self cancelButtonTitle:nil
         destructiveButtonTitle:nil otherButtonTitles:nil] autorelease];
-    for (NSString *title in titles) [menu addButtonWithTitle:title];
+    for (NSUInteger i = 0; i < [titles count]; i++) {
+        NSString *title = [titles objectAtIndex:i];
+        if ([selected containsIndex:i]) title = [title stringByAppendingString:@" \u2713"];
+        [menu addButtonWithTitle:title];
+    }
     menu.cancelButtonIndex = [menu addButtonWithTitle:@"Cancel"];
     [menu showInView:self.navigationController.view];
 }
 
-- (void)popoverAction:(UIButton *)button {
-    [popover dismissPopoverAnimated:NO];
-    [self actionSheet:nil clickedButtonAtIndex:button.tag];
+- (UITableView *)actionTable {
+    return [(UITableViewController *)popover.contentViewController tableView];
 }
 
 - (void)actionSheet:(UIActionSheet *)menu clickedButtonAtIndex:(NSInteger)index {
@@ -1007,6 +1129,7 @@ static UITextField *searchFieldInView(UIView *view) {
     replay = NO;
     retry = retried = NO;
     if (unavailable) {
+        audioRetried = reusedAudio = NO;
         [prepared release];
         prepared = nil;
     }
@@ -1027,7 +1150,7 @@ static UITextField *searchFieldInView(UIView *view) {
     audioButton.hidden = YES;
     BOOL live = [[video objectForKey:@"duration"] isEqualToString:@"Live"];
     shade.hidden = YES;
-    if (audioMode) playback = [[TLJob audio:input live:live fallback:videoBackup
+    if (audioMode) playback = [[TLJob audio:input live:live fallback:(audioRetried ? nil : videoBackup)
         hlsOnly:prepared.directAudio delegate:self] retain];
     else playback = [[TLJob play:input live:live retry:retry candidates:retry ? prepared.alternatives : nil delegate:self] retain];
     [prepared release];
@@ -1052,11 +1175,13 @@ static UITextField *searchFieldInView(UIView *view) {
     switchTime = 0;
     switchPaused = NO;
     if (started && ![player playing]) [playSpinner stopAnimating];
+    if (started) [player publishPlayback];
     [app() refreshPlayback];
     if (!started) [self playbackEnded:audioMode ? TLAudioError : TLNetworkError];
 }
 
 - (void)playbackStateChanged {
+    [player publishPlayback];
     [app() refreshPlayback];
 }
 
@@ -1089,8 +1214,16 @@ static UITextField *searchFieldInView(UIView *view) {
     }
     [prepared release];
     prepared = nil;
-    if (!audioMode && !wasFailed && videoBackup.expires > [NSDate timeIntervalSinceReferenceDate]+10 &&
-        videoBackup.requestedHeight == TLResolution()) prepared = [videoBackup retain];
+    reusedAudio = audioRetried = NO;
+    if (!wasFailed && videoBackup.expires > [NSDate timeIntervalSinceReferenceDate]+10) {
+        if (audioMode && videoBackup.audioList && videoBackup.audioFormat) {
+            prepared = [videoBackup retain];
+            reusedAudio = YES;
+            TLImportantLog(@"Switching to existing AAC position=%.2f", switchTime);
+        } else if (!audioMode && videoBackup.requestedHeight == TLResolution()) {
+            prepared = [videoBackup retain];
+        }
+    }
     playWhenReady = resume;
     poster.hidden = NO;
     if (resume) [self start];
@@ -1110,10 +1243,11 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (void)restorePoster {
-    if (starting || playback || playWhenReady) return;
+    if (page != Detail || starting || playback || playWhenReady) return;
     [playSpinner stopAnimating];
     if (!poster.image) poster.image = smallImage ?: placeholder();
     poster.hidden = NO;
+    if (player.superview == playerPanel) [playerPanel sendSubviewToBack:player];
     play.hidden = NO;
     [self updatePlayTitle];
 }
@@ -1126,7 +1260,11 @@ static UITextField *searchFieldInView(UIView *view) {
     if (failed) TLRejectStream(input, prepared, TLBadVideo);
     if (outcome == TLAudioError) {
         [player discardCache];
-        if (prepared.directAudio && visible && ![app() backgrounded]) {
+        if ((reusedAudio || prepared.directAudio) && !audioRetried && (visible || hiddenPlayback) && ![app() backgrounded]) {
+            audioRetried = YES;
+            reusedAudio = NO;
+            switchTime = [player lastAudioPosition];
+            switchPaused = [player wasAudioPaused];
             playWhenReady = YES;
             [self resolve];
             return;
@@ -1167,6 +1305,7 @@ static UITextField *searchFieldInView(UIView *view) {
     if (outcome == TLAudioError) error = @"The audio could not be played.";
     [self setFailure:error];
     [self restorePoster];
+    [app() layoutStatusBar];
     // The system player sometimes finishes its fullscreen transition after the notification.
     [self performSelector:@selector(restorePoster) withObject:nil afterDelay:0.35];
     if (replay && loop && (visible || hiddenPlayback) && ![app() backgrounded])
@@ -1184,7 +1323,7 @@ static UITextField *searchFieldInView(UIView *view) {
         [verification release];
         verification = nil;
         [self showStatus:nil loading:NO retry:NO];
-        [self.tableView reloadData];
+        [[self listTable] reloadData];
         if (![items count] && ![currentPage hasNext] && page != Detail)
             [self showStatus:@"No music videos found" loading:NO retry:NO];
         return;
@@ -1196,12 +1335,15 @@ static UITextField *searchFieldInView(UIView *view) {
         if (image && image.size.width == (pad() ? 640 : 320) && image.size.height == (pad() ? 480 : 180)) {
             poster.image = image;
             [player setAudioImage:image];
+            [player publishPlayback];
         }
         return;
     }
-    if (job.action == TLThumbnail) {
+    if (job.action == TLThumbnail || job.action == TLGridThumbnail) {
+        if ([loading objectForKey:job.input] != job) return;
         [loading removeObjectForKey:job.input];
         UIImage *image = result ? [UIImage imageWithData:result] : nil;
+        if (job.action == TLGridThumbnail && (image.size.width != 320 || image.size.height != 180)) image = nil;
         if (page == Detail && [job.input isEqualToString:input]) {
             if (image) {
                 [smallImage release];
@@ -1214,14 +1356,15 @@ static UITextField *searchFieldInView(UIView *view) {
             [app() refreshPlayback];
         }
         if (!image && result) TLImportantLog(@"thumbnail decode failed video=%@", job.input);
-        if ([imageOrder count] >= (pad() ? 24 : 8)) {
+        // Sixteen 320x180 RGBA grid thumbnails use at most 3.52 MiB.
+        if ([imageOrder count] >= (job.action == TLGridThumbnail ? 16 : pad() ? 24 : 8)) {
             [images removeObjectForKey:[imageOrder objectAtIndex:0]];
             [imageOrder removeObjectAtIndex:0];
         }
         [imageOrder addObject:job.input];
         [images setObject:image ?: (id)[NSNull null] forKey:job.input];
-        for (UITableViewCell *cell in [self.tableView visibleCells]) {
-            NSIndexPath *path = [self.tableView indexPathForCell:cell];
+        for (UITableViewCell *cell in [[self listTable] visibleCells]) {
+            NSIndexPath *path = [[self listTable] indexPathForCell:cell];
             if (!path || (page == Detail && path.section == 0)) continue;
             if ([cell isKindOfClass:[TLGridCell class]]) {
                 [self fillGrid:(TLGridCell *)cell path:path];
@@ -1291,7 +1434,7 @@ static UITextField *searchFieldInView(UIView *view) {
     if (loadingPage) {
         loadingPage = NO;
         if (!result) {
-            [self.tableView reloadData];
+            [[self listTable] reloadData];
             alert(@"Could not load more videos. Tap Load more\u2026 to retry.");
         } else if (![[result items] count] && ![result hasNext]) {
             [self showPage:[currentPage pageWithoutContinuation] forward:NO];
@@ -1299,12 +1442,14 @@ static UITextField *searchFieldInView(UIView *view) {
         return;
     }
     if (page == Detail) {
-        for (NSString *key in [NSArray arrayWithObjects:@"title", @"author", @"description", @"channel", nil])
+        for (NSString *key in [NSArray arrayWithObjects:@"title", @"author", @"description", @"channel", @"date", @"likes", nil])
             if ([[result objectForKey:key] length]) [video setObject:[result objectForKey:key] forKey:key];
         [token release];
         token = [[result objectForKey:@"comments"] copy];
         [self layoutDetail];
+        [player publishPlayback];
         [app() refreshPlayback];
+        [infoTable reloadData];
         [self showPage:[result objectForKey:@"related"] forward:NO];
     } else {
         if (action == TLFeed || action == TLSearch || action == TLShorts) [self showPage:result forward:NO];
@@ -1317,11 +1462,15 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table {
-    return page == Detail ? 2 : 1;
+    if (table == [self actionTable]) return 1;
+    if (relatedTable && table == self.tableView) return 0;
+    return page == Detail && table != infoTable ? 2 : 1;
 }
 
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
-    if (page == Detail && section == 0) return 1;
+    if (table == [self actionTable]) return [actionTitles count];
+    if (table == infoTable) return 1;
+    if (page == Detail && section == 0) return relatedTable ? 0 : 1;
     if (showingRecent && [items count]) return [items count]+1;
     return [self videoRowCount] + ([previousPages count] ? 1 : 0) + ([currentPage hasNext] && !verification ? 1 : 0);
 }
@@ -1332,8 +1481,9 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
+    if (table == [self actionTable]) return 44;
     if ((page == Detail && path.section == 0) || showingRecent || [self isPrevious:path] || [self isMore:path]) return 44;
-    if (page == Settings || page == About) {
+    if (page == Settings || page == About || page == Library || page == Interval) {
         CGFloat width = table.bounds.size.width - (pad() ? 100 : 40);
         if (page == About) {
             NSArray *entry = [items objectAtIndex:path.row];
@@ -1381,7 +1531,7 @@ static UITextField *searchFieldInView(UIView *view) {
         NSString *key = [item objectForKey:@"id"];
         id image = key ? [images objectForKey:key] : nil;
         if (key && !image) [self thumbnail:key];
-        if (item && ![image isKindOfClass:[UIImage class]]) image = placeholder();
+        if (item && ![image isKindOfClass:[UIImage class]]) image = gridPlaceholder();
         [cell setColumn:i count:count item:item image:image index:index target:self];
     }
 }
@@ -1389,10 +1539,18 @@ static UITextField *searchFieldInView(UIView *view) {
 - (void)thumbnail:(NSString *)key {
     if (!visible || !key) return;
     if ([loading count] >= 2 || [loading objectForKey:key] || [images objectForKey:key]) return;
-    [loading setObject:[TLJob start:TLThumbnail input:key delegate:self] forKey:key];
+    TLAction kind = [self columns] > 1 ? TLGridThumbnail : TLThumbnail;
+    [loading setObject:[TLJob start:kind input:key delegate:self] forKey:key];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    if (table == [self actionTable]) {
+        UITableViewCell *row = [table dequeueReusableCellWithIdentifier:@"action"];
+        if (!row) row = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"action"] autorelease];
+        row.textLabel.text = [actionTitles objectAtIndex:path.row];
+        row.accessoryType = [checkedActions containsIndex:path.row] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        return row;
+    }
     if ([self columns] > 1 && !(page == Detail && path.section == 0) &&
         ![self isPrevious:path] && ![self isMore:path]) {
         TLGridCell *grid = (TLGridCell *)[table dequeueReusableCellWithIdentifier:@"grid"];
@@ -1448,8 +1606,9 @@ static UITextField *searchFieldInView(UIView *view) {
     if (!cell) cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"row"] autorelease];
     BOOL heading = page == Library || page == Settings || page == Interval || (page == Detail && path.section == 0);
     cell.textLabel.font = heading ? [UIFont boldSystemFontOfSize:17] : [UIFont systemFontOfSize:15];
-    cell.textLabel.numberOfLines = page == Settings ? 0 : 2;
-    cell.textLabel.lineBreakMode = page == Settings ? UILineBreakModeWordWrap : UILineBreakModeTailTruncation;
+    BOOL grouped = page == Settings || page == Library || page == Interval;
+    cell.textLabel.numberOfLines = grouped ? 0 : 2;
+    cell.textLabel.lineBreakMode = grouped ? UILineBreakModeWordWrap : UILineBreakModeTailTruncation;
     cell.textLabel.textAlignment = UITextAlignmentLeft;
     cell.textLabel.textColor = [UIColor blackColor];
     cell.detailTextLabel.text = nil;
@@ -1576,8 +1735,13 @@ static UITextField *searchFieldInView(UIView *view) {
 
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (table == [self actionTable]) {
+        [popover dismissPopoverAnimated:NO];
+        [self actionSheet:nil clickedButtonAtIndex:path.row];
+        return;
+    }
     if (page == Detail && path.section == 0) {
-        if ([token length]) [app() open:[[[TLPage alloc] initWithPage:Comments title:@"Comments" value:token] autorelease]];
+        if ([token length]) [self openComments];
         return;
     }
     if (page == Comments) return;
@@ -1618,6 +1782,20 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 @end
 
+@interface TLPlaybackWindow : UIWindow
+@end
+
+@implementation TLPlaybackWindow
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (void)remoteControlReceivedWithEvent:(UIEvent *)event {
+    if (event.type != UIEventTypeRemoteControl) return;
+    [app() handleRemote:event.subtype];
+}
+@end
+
 @implementation TLApp
 - (TLPage *)destination:(NSUInteger)index {
     NSString *title = [destinations() objectAtIndex:index];
@@ -1655,6 +1833,10 @@ static UITextField *searchFieldInView(UIView *view) {
 
 - (void)layoutStatusBar {
     if (!window || !container || [[activePage player] usingSystemFullscreen]) return;
+    UINavigationController *stack = (UINavigationController *)container.selectedViewController;
+    if (customFullscreenActive && !stack.navigationBarHidden)
+        [stack setNavigationBarHidden:YES animated:NO];
+    if (customFullscreenActive) stack.navigationBar.hidden = YES;
     UIApplication *application = [UIApplication sharedApplication];
     if (application.statusBarHidden != customFullscreenActive) {
         if ([application respondsToSelector:@selector(setStatusBarHidden:withAnimation:)])
@@ -1676,7 +1858,6 @@ static UITextField *searchFieldInView(UIView *view) {
             if (CGRectGetMinX(overlap) == CGRectGetMinX(frame)) frame.origin.x += overlap.size.width;
         }
         // Newer navigation controllers already reserve the status bar in their own layout.
-        UINavigationController *stack = (UINavigationController *)container.selectedViewController;
         UINavigationBar *bar = stack.navigationBar;
         if (bar.window && !CGRectIntersectsRect([bar convertRect:bar.bounds toView:window], status) &&
             CGRectEqualToRect(root.frame, window.bounds)) return;
@@ -1693,7 +1874,12 @@ static UITextField *searchFieldInView(UIView *view) {
 
 - (void)setCustomFullscreenActive:(BOOL)active {
     customFullscreenActive = active;
+    UINavigationController *stack = (UINavigationController *)container.selectedViewController;
+    [stack setNavigationBarHidden:active animated:NO];
+    stack.navigationBar.hidden = active;
     [self layoutStatusBar];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(layoutStatusBar) object:nil];
+    if (!active) [self performSelector:@selector(layoutStatusBar) withObject:nil afterDelay:0.2];
 }
 
 - (void)activatePage:(TLPage *)page {
@@ -1750,6 +1936,15 @@ static UITextField *searchFieldInView(UIView *view) {
 
 - (void)togglePlayback {
     [activePage togglePlayback];
+}
+
+- (void)handleRemote:(UIEventSubtype)command {
+    if (!activePage) return;
+    BOOL playing = [[activePage player] playing];
+    if (command == UIEventSubtypeRemoteControlTogglePlayPause ||
+        (command == UIEventSubtypeRemoteControlPlay && !playing) ||
+        (command == UIEventSubtypeRemoteControlPause && playing)) [activePage togglePlayback];
+    else if (command == UIEventSubtypeRemoteControlStop) [activePage resetPlayback];
 }
 
 - (void)returnToVideo {
@@ -1850,7 +2045,10 @@ static UITextField *searchFieldInView(UIView *view) {
     [[activePage player] becomeActive];
     [self layoutStatusBar];
     [activePage restartLoop];
+    [[activePage player] publishPlayback];
+    [self performSelector:@selector(layoutStatusBar) withObject:nil afterDelay:0.15];
     [self refreshPlayback];
+    [activePage restorePoster];
 }
 
 - (void)applicationWillTerminate:(UIApplication *)application {
@@ -1864,7 +2062,7 @@ static UITextField *searchFieldInView(UIView *view) {
         [NSNumber numberWithBool:pad()], @"CustomFullscreen",
         [NSNumber numberWithBool:TLBackgroundSupported()], @"BackgroundPlayback", nil]];
     logDevice();
-    window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+    window = [[TLPlaybackWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     NSString *saved = [defaults() stringForKey:@"TubeRepairURL"];
     NSString *converted = TLRepairTemplate(saved);
     if (saved && ![saved isEqualToString:converted]) [defaults() setObject:converted forKey:@"TubeRepairURL"];
@@ -1887,6 +2085,10 @@ static UITextField *searchFieldInView(UIView *view) {
         [window addSubview:container.view];
     }
     [window makeKeyAndVisible];
+    if (TLBackgroundSupported() && [application respondsToSelector:@selector(beginReceivingRemoteControlEvents)]) {
+        [application beginReceivingRemoteControlEvents];
+        [window becomeFirstResponder];
+    }
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(statusBarChanged:)
         name:UIApplicationDidChangeStatusBarFrameNotification object:nil];
 }

@@ -78,6 +78,11 @@ def render_icons():
 
 def render_tabs():
     subprocess.run(["rsvg-convert", "-o", folder / "Placeholder.png", artwork / "placeholder.svg"], check=True)
+    wide = (artwork / "placeholder.svg").read_text(encoding="utf-8")
+    wide = wide.replace('viewBox="0 0 120 90" width="120" height="90"',
+                        'viewBox="-20 0 160 90" width="320" height="180"')
+    wide = wide.replace('<rect width="120" height="90"', '<rect x="-20" width="160" height="90"')
+    render("PlaceholderWide", wide)
     for tab in sorted((artwork / "tabs").glob("*.svg")):
         for suffix, size in (("", "30"), ("@2x", "60")):
             name = "Tab" + tab.stem + suffix + ".png"

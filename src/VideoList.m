@@ -105,6 +105,32 @@ static NSString *videoDuration(TLJSON *json, int node) {
     return time ?: TLDuration([json string:[json field:@"lengthSeconds" in:node]]);
 }
 
+NSDictionary *TLVideoDetails(TLJSON *json) {
+    int primary = [json find:@"videoPrimaryInfoRenderer" in:1];
+    NSString *title = [json text:[json field:@"title" in:primary]];
+    NSString *date = [json text:[json field:@"dateText" in:primary]];
+    if (![date length]) date = [json text:[json field:@"relativeDateText" in:primary]];
+    int actions = [json field:@"videoActions" in:primary];
+    int like = [json find:@"likeButtonViewModel" in:actions];
+    int button = [json find:@"buttonViewModel" in:like];
+    NSString *count = [json text:[json field:@"title" in:button]];
+    if (![count length]) {
+        int toggle = [json find:@"toggleButtonRenderer" in:actions];
+        NSString *icon = [json string:[json find:@"iconType" in:[json field:@"defaultIcon" in:toggle]]];
+        if (![icon length] || [icon isEqualToString:@"LIKE"])
+            count = [json text:[json field:@"defaultText" in:toggle]];
+    }
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    if ([title length]) [result setObject:title forKey:@"title"];
+    if ([date length]) [result setObject:date forKey:@"date"];
+    if ([count length] && [count rangeOfCharacterFromSet:[NSCharacterSet decimalDigitCharacterSet]].location != NSNotFound) {
+        if ([count rangeOfString:@"like" options:NSCaseInsensitiveSearch].location == NSNotFound)
+            count = [count stringByAppendingString:[count isEqualToString:@"1"] ? @" like" : @" likes"];
+        [result setObject:count forKey:@"likes"];
+    }
+    return result;
+}
+
 static BOOL shortDuration(TLJSON *json, int node) {
     int overlay = [json find:@"thumbnailOverlayTimeStatusRenderer" in:[json field:@"thumbnailOverlays" in:node]];
     NSString *seconds = [json string:[json field:@"lengthSeconds" in:node]];

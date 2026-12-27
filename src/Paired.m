@@ -237,11 +237,11 @@ int TLLoadPlaylists(TLStream *stream, TLJob *job) {
             status = probe([audio URLForSequence:video.ended ? audio.sequence : video.sequence],
                            stream.agent, job, &time, YES, NO, nil);
             if (paired && status <= 0) return status;
-            if (stream.backgroundAudio && status > 0) stream.audioFormat = status;
+            if (status > 0) stream.audioFormat = status;
             if (paired) stream.format = [stream.format stringByAppendingString:@" (combined)"];
         }
     }
-    if (paired && !stream.audioFormat) {
+    if (paired && !stream.backgroundAudio) {
         if (![audio storeIndex]) return TLBadPlaylist;
     } else if (audio && !audio.body && ![audio renderAudioFormat:stream.audioFormat legacy:stream.legacy]) return TLBadPlaylist;
     stream.videoList = video;

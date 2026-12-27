@@ -8,11 +8,10 @@
     NSCondition *gate;
     int file, size, status;
     BOOL cancelled, streaming;
-    unsigned char pending[8192];
-    int pendingSize;
+    NSUInteger firstSegment, writing;
     NSMutableData *index;
 }
-- (id)initWithStream:(TLStream *)stream;
+- (id)initWithStream:(TLStream *)stream position:(double)seconds;
 - (void)cancel;
 - (BOOL)complete;
 - (BOOL)reusable;

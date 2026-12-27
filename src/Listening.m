@@ -9,8 +9,7 @@
 
 @interface TLAudioCache ()
 - (BOOL)writeBytes:(const void *)data length:(int)length;
-- (int)readAt:(int)offset data:(void *)bytes length:(int)length;
-- (int)offsetForSegment:(long long)sequence;
+- (int)readSegment:(long long)number offset:(int)offset data:(void *)bytes length:(int)length;
 - (void)wake;
 @end
 
@@ -20,8 +19,13 @@ static int storeFrame(void *context, const void *bytes, int length) {
     return [(TLAudioCache *)context writeBytes:bytes length:length];
 }
 
+typedef struct {
+    int offset, length;
+    BOOL finished;
+} TLCachedSegment;
+
 @implementation TLAudioCache
-- (id)initWithStream:(TLStream *)stream {
+- (id)initWithStream:(TLStream *)stream position:(double)position {
     if ((self = [super init])) {
         TLPlaylist *list = stream.audioList ?: stream.videoList;
         double seconds = stream.directAudio ? stream.seconds : [list duration];
@@ -44,7 +48,13 @@ static int storeFrame(void *context, const void *bytes, int length) {
             return nil;
         }
         gate = [[NSCondition alloc] init];
-        index = [[NSMutableData alloc] init];
+        NSUInteger count = stream.directAudio ? 1 : list.count;
+        if (!count || count > 65536) {
+            [self release];
+            return nil;
+        }
+        firstSegment = stream.directAudio ? 0 : [list sequenceForTime:&position] - list.sequence;
+        index = [[NSMutableData alloc] initWithLength:count * sizeof(TLCachedSegment)];
         source = [stream retain];
         [NSThread detachNewThreadSelector:@selector(download:) toTarget:self withObject:nil];
     }
@@ -88,51 +98,34 @@ static int storeFrame(void *context, const void *bytes, int length) {
 
 - (BOOL)writeBytes:(const void *)data length:(int)length {
     [gate lock];
-    if (!streaming && !cancelled) {
-        if (TLCacheFits(size, length) && write(file, data, length) == length) size += length;
-        else {
-            streaming = YES;
-            TLImportantLog(@"Audio cache unavailable, continuing with streaming");
-        }
+    BOOL ok = !cancelled && TLCacheFits(size, length) && write(file, data, length) == length;
+    if (ok) {
+        size += length;
+        ((TLCachedSegment *)[index mutableBytes])[writing].length += length;
+    } else if (!cancelled) {
+        streaming = YES;
+        TLImportantLog(@"Audio cache unavailable, switching to streaming");
     }
-    if (streaming) {
-        while (pendingSize && !cancelled) [gate wait];
-        if (!cancelled) {
-            memcpy(pending, data, length);
-            pendingSize = length;
-        }
-    }
-    BOOL ok = !cancelled;
     [gate broadcast];
     [gate unlock];
     return ok;
 }
 
-- (int)offsetForSegment:(long long)sequence {
+- (int)readSegment:(long long)number offset:(int)offset data:(void *)bytes length:(int)length {
     TLPlaylist *list = source.audioList ?: source.videoList;
-    NSUInteger i = (NSUInteger)(sequence-list.sequence);
+    NSUInteger i = source.directAudio ? 0 : (NSUInteger)(number-list.sequence);
+    if (i >= [index length]/sizeof(TLCachedSegment)) return TLTruncated;
     [gate lock];
-    int result = i < [index length]/sizeof(int) ? ((const int *)[index bytes])[i] : -1;
-    [gate unlock];
-    return result;
-}
-
-- (int)readAt:(int)offset data:(void *)bytes length:(int)length {
-    [gate lock];
-    if (offset >= size && !pendingSize && !status && !cancelled)
+    const TLCachedSegment *part = (const TLCachedSegment *)[index bytes] + i;
+    if (offset >= part->length && !part->finished && !status && !cancelled && !streaming)
         [gate waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
-    int n = MIN(length, size-offset);
+    int n = MIN(length, part->length-offset);
     if (cancelled) n = TLTruncated;
     else if (n > 0) {
-        if (pread(file, bytes, n, offset) != n) n = TLStorageFailed;
-    } else if (pendingSize) {
-        n = MIN(length, pendingSize);
-        memcpy(bytes, pending, n);
-        pendingSize -= n;
-        memmove(pending, pending+n, pendingSize);
-        [gate broadcast];
-    } else if (!status) n = 0;
-    else n = status > 0 ? -1 : status;
+        if (pread(file, bytes, n, part->offset+offset) != n) n = TLStorageFailed;
+    } else if (part->finished) n = -1;
+    else if (streaming) n = TLStorageFailed;
+    else if (status) n = TLTruncated;
     [gate unlock];
     return n;
 }
@@ -147,11 +140,13 @@ static int storeFrame(void *context, const void *bytes, int length) {
     for (NSUInteger i = 0; i < count; i++) {
         [gate lock];
         BOOL stop = cancelled;
-        if (!stop && !streaming) [index appendBytes:&size length:sizeof(size)];
+        // Start at the requested segment. Fill the earlier part for replay afterwards.
+        writing = (firstSegment+i) % count;
+        ((TLCachedSegment *)[index mutableBytes])[writing].offset = size;
         [gate unlock];
         if (stop) break;
         NSAutoreleasePool *segment = [[NSAutoreleasePool alloc] init];
-        NSURL *url = source.directAudio ? source.url : [list URLForSequence:list.sequence+i];
+        NSURL *url = source.directAudio ? source.url : [list URLForSequence:list.sequence+writing];
         TLHTTP *http = url ? [TLHTTP segment:url headers:fields pool:connections] : nil;
         result = TLAudioHTTP;
         if (http.status == 200 && source.directAudio) {
@@ -165,9 +160,13 @@ static int storeFrame(void *context, const void *bytes, int length) {
         if (result > 0) [http recycle:connections];
         [segment drain];
         if (result <= 0) break;
+        [gate lock];
+        ((TLCachedSegment *)[index mutableBytes])[writing].finished = YES;
+        [gate broadcast];
+        [gate unlock];
     }
     [gate lock];
-    status = (size || streaming) && result > 0 && !cancelled ? 1 : result < 0 ? result : TLTruncated;
+    status = size && result > 0 && !cancelled && !streaming ? 1 : result < 0 ? result : TLTruncated;
     TLImportantLog(@"audio preload bytes=%d status=%d", size, status);
     [gate broadcast];
     [gate unlock];
@@ -390,12 +389,9 @@ static int parseFrame(void *context, const void *bytes, int length) {
     double total = stream.directAudio ? stream.seconds : [list duration];
     double start = offset;
     sequence = [list sequenceForTime:&start];
-    int cursor = cache && list ? [cache offsetForSegment:sequence] : 0;
+    int cursor = 0;
     if (stream.directAudio) skipSeconds = start;
-    else if (cursor < 0) {
-        cursor = 0;
-        skipSeconds = start;
-    }
+    TLLog(@"audio start position=%.2f segment=%lld cache=%d", start, sequence, cache != nil);
     if (!list.ended && list.count > 3) sequence += list.count - 3;
     [gate lock];
     duration = total;
@@ -405,15 +401,16 @@ static int parseFrame(void *context, const void *bytes, int length) {
                                 stream.directAudio ? kAudioFileM4AType : kAudioFileAAC_ADTSType, &parser);
     NSDictionary *fields = [NSDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
     int misses = 0;
+    BOOL useCache = cache != nil;
     while (!error) {
         [gate lock];
         while (paused && !stopped) [gate wait];
         BOOL done = stopped;
         [gate unlock];
         if (done) break;
-        if (cache) {
+        if (useCache) {
             unsigned char data[4096];
-            int n = [cache readAt:cursor data:data length:sizeof(data)];
+            int n = [cache readSegment:sequence offset:cursor data:data length:sizeof(data)];
             if (n > 0) {
                 cursor += n;
                 [self parsing:data length:n];
@@ -421,7 +418,10 @@ static int parseFrame(void *context, const void *bytes, int length) {
                 [gate lock];
                 [self enqueue];
                 [gate unlock];
-                break;
+                if (stream.directAudio || ++sequence >= list.sequence+(long long)list.count) break;
+                cursor = 0;
+            } else if (n == TLStorageFailed && !cursor) {
+                useCache = NO;
             } else if (n < 0) {
                 error = n;
                 break;
