@@ -1,12 +1,14 @@
 #import "Media.h"
 
 typedef enum {
-    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster
+    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster, TLAudio, TLRepair, TLTestRepair, TLVerifyMusic, TLAudioHLS
 } TLAction;
 
 @class TLJob;
 @protocol TLJobDelegate <NSObject>
 - (void)job:(TLJob *)job finished:(id)result;
+@optional
+- (void)job:(TLJob *)job verified:(NSDictionary *)item;
 @end
 
 @interface TLJob : NSObject {
@@ -21,11 +23,15 @@ typedef enum {
     NSSet *excludedIDs;
     int playbackFailure, quality;
     BOOL liveHint;
-    NSString *repairTemplate;
+    NSString *repairTemplate, *repairReport;
 }
 @property(nonatomic,readonly) TLAction action;
 @property(nonatomic,readonly) NSString *input;
 @property(nonatomic,readonly) int playbackFailure;
+@property(nonatomic,copy) NSString *repairReport;
++ (TLJob *)audio:(NSString *)value live:(BOOL)live fallback:(TLStream *)fallback hlsOnly:(BOOL)hlsOnly delegate:(id<TLJobDelegate>)target;
++ (TLJob *)testRepair:(NSString *)pattern video:(NSString *)key delegate:(id<TLJobDelegate>)target;
++ (TLJob *)verify:(NSArray *)items delegate:(id<TLJobDelegate>)target;
 + (TLJob *)start:(TLAction)action input:(NSString *)input delegate:(id<TLJobDelegate>)delegate;
 + (TLJob *)play:(NSString *)input live:(BOOL)live retry:(BOOL)retry
        candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)delegate;
@@ -35,6 +41,7 @@ typedef enum {
 - (BOOL)cancelled;
 @end
 
+NSString *TLCategory(TLJSON *json, int node);
 NSString *TLDuration(NSString *seconds);
 NSString *TLVideoSubtitle(NSDictionary *video);
 NSArray *TLReadComments(TLJSON *json);

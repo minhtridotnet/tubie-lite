@@ -2,7 +2,21 @@
 #import <AudioToolbox/AudioQueue.h>
 #import <AudioToolbox/AudioFileStream.h>
 
-@class TLListening, TLConnectionPool;
+@class TLListening, TLConnectionPool, TLAudioCache;
+@interface TLAudioCache : NSObject {
+    TLStream *source;
+    NSCondition *gate;
+    int file, size, status;
+    BOOL cancelled, streaming;
+    unsigned char pending[8192];
+    int pendingSize;
+    NSMutableData *index;
+}
+- (id)initWithStream:(TLStream *)stream;
+- (void)cancel;
+- (BOOL)complete;
+- (BOOL)reusable;
+@end
 @protocol TLListeningDelegate <NSObject>
 - (void)audioReady:(TLListening *)source;
 - (void)audioEnded:(TLListening *)source;
@@ -11,6 +25,8 @@
 @interface TLListening : NSObject {
     id<TLListeningDelegate> delegate;
     TLStream *stream;
+    TLAudioCache *cache;
+    double skipSeconds;
     TLPlaylist *list;
     TLConnectionPool *connections;
     NSCondition *gate;
@@ -26,7 +42,7 @@
 }
 @property(nonatomic,readonly) double duration;
 @property(nonatomic,readonly) OSStatus error;
-- (id)initWithStream:(TLStream *)source position:(double)seconds delegate:(id<TLListeningDelegate>)target;
+- (id)initWithStream:(TLStream *)source position:(double)seconds cache:(TLAudioCache *)buffer delegate:(id<TLListeningDelegate>)target;
 - (void)startPaused:(BOOL)pause;
 - (void)setPaused:(BOOL)pause;
 - (double)position;

@@ -61,7 +61,7 @@ static int segmentFormat(char *line) {
     if (end) *end = 0;
     const char *scheme = strstr(line, "://");
     int result = 1;
-    if ((scheme && strncasecmp(line, "https://", 8)) || !line[0] ||
+    if ((scheme && strncasecmp(line, "https://", 8) && strncasecmp(line, "http://", 7)) || !line[0] ||
         (!strncasecmp(line, "https://", 8) && (!line[8] || line[8] == '/')) ||
         strpbrk(line, " \t\r\\") || (!scheme && strchr(line, ':'))) result = TLBadPlaylist;
     if (strcasestr(line, ".m4s") || strcasestr(line, ".mp4") || strcasestr(line, ".m4a") ||
@@ -139,6 +139,7 @@ int TLPlaylistFailure(NSString *text) {
             if (!isfinite(item.seconds) || item.seconds <= 0 || item.seconds > 86400) return TLBadPlaylist;
         } else if (line[0] != '#') {
             if (!item.seconds || ended) return TLBadPlaylist;
+            if (!strncasecmp(line, "http://", 7) && ![[base scheme] isEqualToString:@"http"]) return TLBadPlaylist;
             int format = segmentFormat(line);
             if (format < 0) return format;
             item.length = (unsigned short)strlen(line);
@@ -228,7 +229,9 @@ int TLPlaylistFailure(NSString *text) {
     line[item.length] = 0;
     NSString *uri = [NSString stringWithUTF8String:line];
     NSURL *url = uri ? [[NSURL URLWithString:uri relativeToURL:base] absoluteURL] : nil;
-    if (![[url scheme] isEqualToString:@"https"] || ![url host] || [url user] || TLPlaylistFailure([url path]) == TLMP4)
+    if ((![[url scheme] isEqualToString:@"https"] &&
+        !([[base scheme] isEqualToString:@"http"] && [[url scheme] isEqualToString:@"http"] &&
+          [[[base host] lowercaseString] isEqualToString:[[url host] lowercaseString]])) || ![url host] || [url user] || TLPlaylistFailure([url path]) == TLMP4)
         return nil;
     return url;
 }
@@ -251,7 +254,7 @@ int TLPlaylistFailure(NSString *text) {
 }
 
 - (BOOL)renderWithAudio:(TLPlaylist *)audio prefix:(NSString *)prefix legacy:(BOOL)legacy extension:(const char *)extension {
-    if (!indexData || (audio && !audio->indexData)) return NO;
+    if (!indexData || (audio && !audio->indexData && !audio->ended)) return NO;
     long long first = sequence;
     NSUInteger vi = 0, ai = 0, size = count;
     if (audio) {
@@ -265,14 +268,17 @@ int TLPlaylistFailure(NSString *text) {
         }
     }
     const Segment *video = (const Segment *)[indexData bytes] + start + vi;
-    const Segment *sound = audio ? (const Segment *)[audio->indexData bytes] + audio->start + ai : NULL;
+    const Segment *sound = audio && audio->indexData ? (const Segment *)[audio->indexData bytes] + audio->start + ai : NULL;
     double drift = 0;
     int duration = MAX(1, target);
     for (NSUInteger i = 0; i < size; i++) {
-        if (sound) {
-            if (video[i].discontinuity != sound[i].discontinuity) return NO;
+        if (audio) {
+            Segment stored;
+            if (!sound && ![audio segment:&stored at:first+i]) return NO;
+            const Segment *track = sound ? &sound[i] : &stored;
+            if (video[i].discontinuity != track->discontinuity) return NO;
             if (video[i].discontinuity) drift = 0;
-            drift += video[i].seconds - sound[i].seconds;
+            drift += video[i].seconds - track->seconds;
             if (fabs(drift) > 0.5) return NO;
         }
         duration = MAX(duration, (int)ceil(video[i].seconds));

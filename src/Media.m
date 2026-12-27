@@ -6,7 +6,7 @@
 #include <string.h>
 
 @implementation TLStream
-@synthesize url, audio, client, agent, format, variant, duration, expires;
+@synthesize url, audio, client, agent, format, variant, duration, expires, seconds, directAudio;
 @synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat, height, codecs, frameRate;
 @synthesize alternatives, videoList, audioList;
 @synthesize inspect, strictProfile, suspect, bandwidth, resolution, rendition, requestedHeight;
@@ -76,13 +76,26 @@ NSString *TLRepairTemplate(NSString *pattern) {
     return [value stringByReplacingOccurrencesOfString:@"{height}" withString:@"%height%"];
 }
 
+BOOL TLRepairRedirect(NSURL *from, NSURL *to) {
+    if ([[to scheme] isEqualToString:@"https"]) return YES;
+    return [[from scheme] isEqualToString:@"http"] && [[to scheme] isEqualToString:@"http"] &&
+           [[[from host] lowercaseString] isEqualToString:[[to host] lowercaseString]];
+}
+
 NSURL *TLTubeRepairURL(NSString *pattern, NSString *videoID, int height) {
     pattern = TLRepairTemplate(pattern);
-    if (![pattern hasPrefix:@"https://"] || [pattern length] > 2048 || !TLVideoID(videoID) ||
-        [pattern rangeOfString:@"%id%"].location == NSNotFound ||
+    BOOL secure = [pattern hasPrefix:@"https://"];
+    if ((!secure && ![pattern hasPrefix:@"http://"]) || [pattern length] > 2048 || !TLVideoID(videoID) ||
         [pattern rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound)
         return nil;
-    NSRange path = [pattern rangeOfString:@"/" options:0 range:NSMakeRange(8, [pattern length]-8)];
+    if ([pattern rangeOfString:@"%id%"].location == NSNotFound) {
+        if ([pattern length] == (secure ? 8 : 7)) return nil;
+        if ([pattern rangeOfString:@"?"].location != NSNotFound || [pattern rangeOfString:@"%"].location != NSNotFound)
+            return nil;
+        pattern = [pattern stringByAppendingString:[pattern hasSuffix:@"/"] ? @"getvideo/%id%" : @"/getvideo/%id%"];
+    }
+    NSUInteger start = secure ? 8 : 7;
+    NSRange path = [pattern rangeOfString:@"/" options:0 range:NSMakeRange(start, [pattern length]-start)];
     if (path.location == NSNotFound || [[pattern substringToIndex:path.location] rangeOfString:@"%"].location != NSNotFound)
         return nil;
     NSString *value = [pattern stringByReplacingOccurrencesOfString:@"%id%" withString:videoID];
@@ -91,7 +104,7 @@ NSURL *TLTubeRepairURL(NSString *pattern, NSString *videoID, int height) {
     if ([value rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"{}#\\"]].location != NSNotFound)
         return nil;
     NSURL *url = [NSURL URLWithString:value];
-    if (![[url host] length] || [url user] || [url password] || ([url port] && [[url port] intValue] != 443) ||
+    if (![[url host] length] || [url user] || [url password] || ([url port] && [[url port] intValue] != (secure ? 443 : 80)) ||
         ![[url path] length]) return nil;
     return url;
 }
@@ -184,6 +197,52 @@ static int audioRank(NSString *name, BOOL original, BOOL standard) {
     if (original || [label rangeOfString:@"original"].location != NSNotFound ||
         [label rangeOfString:@"g\u1ed1c"].location != NSNotFound) return 3;
     return standard ? 2 : 1;
+}
+
+BOOL TLTryRepair(TLPlaybackOutcome outcome, BOOL armv6, BOOL tried, BOOL configured) {
+    return outcome == TLPlaybackError && armv6 && !tried && configured;
+}
+
+BOOL TLCacheFits(int used, int length) {
+    return used >= 0 && length > 0 && length <= 24*1024*1024-used;
+}
+
+BOOL TLPreloadAudio(int system, double seconds, BOOL live) {
+    return system >= 4 && !live && seconds > 0 && seconds <= 900;
+}
+
+NSArray *TLDirectAudio(TLJSON *json) {
+    NSMutableArray *tracks = [NSMutableArray array], *scores = [NSMutableArray array];
+    int formats = [json field:@"adaptiveFormats" in:[json field:@"streamingData" in:1]];
+    for (int f = [json first:formats]; f; f = [json next:f]) {
+        NSString *mime = [json string:[json field:@"mimeType" in:f]];
+        BOOL lc = [mime isEqualToString:@"audio/mp4; codecs=\"mp4a.40.2\""];
+        if (!lc && ![mime isEqualToString:@"audio/mp4; codecs=\"mp4a.40.5\""]) continue;
+        if ([json field:@"drmFamilies" in:f] || [json field:@"licenseInfos" in:f] ||
+            [json field:@"drmTrackType" in:f] || [[json string:[json field:@"isEncrypted" in:f]] boolValue]) continue;
+        int track = [json field:@"audioTrack" in:f];
+        int rank = audioRank([json text:[json field:@"displayName" in:track]],
+                             [[json string:[json field:@"audioIsOriginal" in:track]] boolValue],
+                             [[json string:[json field:@"audioIsDefault" in:track]] boolValue]);
+        if (!rank) continue;
+        NSString *link = [json string:[json field:@"url" in:f]];
+        NSURL *url = [link hasPrefix:@"https://"] ? [NSURL URLWithString:link] : nil;
+        if (![[url host] length] || [url user] || [url port]) continue;
+        int bitrate = [[json string:[json field:@"bitrate" in:f]] intValue];
+        if (!bitrate) bitrate = [[json string:[json field:@"averageBitrate" in:f]] intValue];
+        int tier = lc && bitrate >= 120000 && bitrate <= 165000 ? 3 : bitrate >= 96000 ? 2 : 1;
+        int score = rank*1000000 + tier*200000 + MIN(160000, MAX(0, bitrate));
+        NSUInteger index = 0;
+        while (index < [scores count] && [[scores objectAtIndex:index] intValue] >= score) index++;
+        TLStream *candidate = [[[TLStream alloc] init] autorelease];
+        candidate.url = url;
+        candidate.directAudio = candidate.inspect = YES;
+        candidate.bandwidth = bitrate;
+        candidate.format = [NSString stringWithFormat:@"AAC-%@ %d kbps", lc ? @"LC" : @"HE", bitrate/1000];
+        [tracks insertObject:candidate atIndex:index];
+        [scores insertObject:[NSNumber numberWithInt:score] atIndex:index];
+    }
+    return tracks;
 }
 
 static BOOL compatible(NSString *codecs, BOOL external) {
@@ -303,10 +362,10 @@ static NSDictionary *attributes(NSString *line) {
 static NSURL *resolve(NSString *path, NSURL *base) {
     if (![path length]) return nil;
     NSURL *url = [[NSURL URLWithString:path relativeToURL:base] absoluteURL];
-    return [[url scheme] isEqualToString:@"https"] ? url : nil;
+    return TLRepairRedirect(base, url) ? url : nil;
 }
 
-NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
+static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL audioOnly) {
     NSMutableArray *variants = [NSMutableArray array];
     NSMutableDictionary *audio = [NSMutableDictionary dictionary];
     NSMutableDictionary *ranks = [NSMutableDictionary dictionary];
@@ -345,12 +404,14 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
               resolution ?: @"missing", codecs ?: @"missing");
         if (group && ![ranks objectForKey:group]) continue;
         BOOL probe = legacy && !sound && !compatible(codecs, NO);
-        if ([dimensions count] != 2) continue;
-        if (!compatible(codecs, sound != nil || probe) && !(legacy && ![codecs length])) continue;
+        BOOL separate = audioOnly && sound;
+        if (!separate && [dimensions count] != 2) continue;
+        if (!separate && !compatible(codecs, sound != nil || probe) && !(legacy && ![codecs length])) continue;
         if ([resolution rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789x"] invertedSet]].location != NSNotFound) continue;
-        int width = [[dimensions objectAtIndex:0] intValue], rows = [[dimensions objectAtIndex:1] intValue];
+        int width = separate ? 0 : [[dimensions objectAtIndex:0] intValue];
+        int rows = separate ? 0 : [[dimensions objectAtIndex:1] intValue];
         int height = MIN(width, rows);
-        if (height < 144 || height > 360 || [[a objectForKey:@"FRAME-RATE"] doubleValue] > 30.1) continue;
+        if (!separate && (height < 144 || height > 360 || [[a objectForKey:@"FRAME-RATE"] doubleValue] > 30.1)) continue;
         NSURL *url = resolve(line, base);
         if (!url) continue;
         TLStream *stream = [[[TLStream alloc] init] autorelease];
@@ -366,18 +427,27 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
                             stream.bandwidth, sound != nil, [a objectForKey:@"FRAME-RATE"] ?: @""];
         stream.codecs = codecs;
         stream.frameRate = [[a objectForKey:@"FRAME-RATE"] doubleValue];
-        stream.format = [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
+        stream.format = separate ? @"HLS AAC" : [NSString stringWithFormat:@"HLS MPEG-TS %dp", height];
         stream.variant = [NSString stringWithFormat:@"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%@,CODECS=\"%@\"%@",
                           MAX(1, stream.bandwidth), resolution,
                           codecs ?: @"", sound ? @",AUDIO=\"audio\"" : @""];
         int score = (group ? [[ranks objectForKey:group] intValue] : 1) * 1000 + height;
-        if (legacy && sound) score -= 5000;
+        if ([codecs length] && [codecs rangeOfString:@"mp4a.40.2"].location != NSNotFound) score++;
+        if (legacy && sound && !audioOnly) score -= 5000;
         NSUInteger index = 0;
         while (index < [variants count] && [[[variants objectAtIndex:index] objectForKey:@"score"] intValue] >= score) index++;
         [variants insertObject:[NSDictionary dictionaryWithObjectsAndKeys:stream, @"stream",
                               [NSNumber numberWithInt:score], @"score", nil] atIndex:index];
     }
     return [variants valueForKey:@"stream"];
+}
+
+NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
+    return parseVariants(master, base, legacy, NO);
+}
+
+NSArray *TLAudioVariants(NSString *master, NSURL *base) {
+    return parseVariants(master, base, YES, YES);
 }
 
 NSArray *TLPreferBaseline(NSArray *variants) {

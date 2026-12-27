@@ -286,7 +286,14 @@ static void checkAdvanced(void) {
     assert([[TLTubeRepairURL(pattern, video, 240) absoluteString] isEqualToString:
             @"https://example.org/abcdefghijk?quality=240"]);
     assert([[TLTubeRepairURL(pattern, video, 0) query] isEqualToString:@"quality=auto"]);
-    for (NSString *invalid in [NSArray arrayWithObjects:@"", @"http://example.org/{id}", @"https://example.org/",
+    assert([[TLTubeRepairURL(@"https://example.org/", video, 0) path] isEqualToString:@"/getvideo/abcdefghijk"]);
+    NSURL *plain = TLTubeRepairURL(@"http://example.org/%id%", video, 0);
+    NSURL *secure = TLTubeRepairURL(@"https://example.org", video, 0);
+    assert([[plain scheme] isEqualToString:@"http"]);
+    assert(TLRepairRedirect(plain, secure) && TLRepairRedirect(plain, plain));
+    assert(!TLRepairRedirect(secure, plain));
+    assert(!TLRepairRedirect(plain, [NSURL URLWithString:@"http://other.org/getvideo/abcdefghijk"]));
+    for (NSString *invalid in [NSArray arrayWithObjects:@"", @"http://example.org:443/{id}", @"https://example.org?x=1",
             @"https://u:p@example.org/{id}", @"https://example.org/{id}/{unknown}", @"https://example.org/{id}#frag", nil])
         assert(!TLTubeRepairURL(invalid, video, 0));
     assert(!TLTubeRepairURL(pattern, @"bad ID", 0));
@@ -349,11 +356,54 @@ static void checkAdvanced(void) {
     assert(!TLStreamRejection(video, stream));
 }
 
+static void checkAudioMode(void) {
+    TLJSON *json = parse(@"{\"streamingData\":{\"adaptiveFormats\":["
+        "{\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.5\\\"\",\"bitrate\":48000,\"url\":\"https://example.org/low\"},"
+        "{\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"bitrate\":128000,\"url\":\"https://example.org/lc\"},"
+        "{\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"bitrate\":160000,\"url\":\"https://example.org/dub\","
+        "\"audioTrack\":{\"displayName\":\"Dubbed\"}},"
+        "{\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"url\":\"https://example.org/webm\"}]}}");
+    NSArray *tracks = TLDirectAudio(json);
+    assert([tracks count] == 2);
+    assert([[[[tracks objectAtIndex:0] url] path] isEqualToString:@"/lc"]);
+    assert([[[[tracks lastObject] url] path] isEqualToString:@"/low"]);
+    NSString *master = @"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Original\",URI=\"sound.m3u8\"\n"
+                        "#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS=\"vp09,mp4a.40.2\",AUDIO=\"a\"\nvideo.m3u8\n";
+    NSURL *base = [NSURL URLWithString:@"https://example.org/master.m3u8"];
+    assert(![TLVariants(master, base, YES) count]);
+    TLStream *sound = [TLAudioVariants(master, base) lastObject];
+    assert([[sound.audio path] isEqualToString:@"/sound.m3u8"]);
+    TLPlaylist *audio = parsePlaylist(@"#EXTM3U\n#EXTINF:4,\na.aac\n#EXT-X-ENDLIST\n", base);
+    assert([audio storeIndex]);
+    TLPlaylist *video = parsePlaylist(@"#EXTM3U\n#EXTINF:4,\nv.ts\n#EXT-X-ENDLIST\n", base);
+    assert([video renderWithAudio:audio prefix:@"" legacy:YES]);
+    assert(TLPreloadAudio(4, 900, NO) && !TLPreloadAudio(4, 901, NO));
+    assert(!TLPreloadAudio(3, 60, NO) && !TLPreloadAudio(4, 0, NO) && !TLPreloadAudio(4, 30, YES));
+    assert(TLCacheFits(24*1024*1024-1, 1) && !TLCacheFits(24*1024*1024, 1));
+    assert(!TLCacheFits(-1, 1) && !TLCacheFits(0, -1));
+    assert(TLTryRepair(TLPlaybackError, YES, NO, YES));
+    assert(!TLTryRepair(TLPlaybackError, YES, YES, YES));
+    assert(!TLTryRepair(TLPlaybackError, YES, NO, NO));
+    assert(!TLTryRepair(TLPreloadExit, YES, NO, YES));
+    assert([TLCategory(parse(@"{\"microformat\":{\"playerMicroformatRenderer\":{\"category\":\"Music\"}}}"), 1)
+            isEqualToString:@"Music"]);
+    assert([TLCategory(parse(@"{\"categoryId\":10}"), 1) isEqualToString:@"Music"]);
+    assert(!TLCategory(parse(@"{\"title\":\"Music\"}"), 1));
+    NSMutableArray *history = [NSMutableArray array];
+    for (int i = 0; i < 100; i++) [history addObject:[NSNumber numberWithInt:i]];
+    TLVideoPage *first = [[[TLVideoPage alloc] initWithVideos:history offset:0 continuation:nil] autorelease];
+    TLVideoPage *second = [first nextLocalPage], *third = [second nextLocalPage];
+    assert([[first items] count] == 40 && [[second items] count] == 40 && [[third items] count] == 20);
+    assert(![third hasNext] && ![third nextLocalPage]);
+    assert([[[third items] lastObject] intValue] == 99);
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     checkLog();
     checkAdvanced();
     checkPages();
+    checkAudioMode();
     checkPlayback();
     checkConnections();
     checkSearch();

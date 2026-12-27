@@ -199,6 +199,16 @@ int TLInspectMP4(TLReadAt read, void *source, TLVideoInfo *info) {
     Box root = {0, INT64_MAX, {0}}, moov, entry;
     if (!box(read, source, 0, root.end, &entry) || memcmp(entry.type, "ftyp", 4)) return TLBadMP4;
     root.start = entry.end;
+    // AudioFileStream needs the sample tables before the first media payload.
+    if (!info) {
+        int64_t pos = root.start;
+        for (int i = 0; i < 16; i++) {
+            if (!box(read, source, pos, root.end, &entry) || !memcmp(entry.type, "mdat", 4)) return TLBadMP4;
+            if (!memcmp(entry.type, "moov", 4)) break;
+            pos = entry.end;
+        }
+        if (memcmp(entry.type, "moov", 4)) return TLBadMP4;
+    }
     if (!child(read, source, root, "moov", &moov) || moov.end-moov.start > 256*1024) return TLBadMP4;
     int video = 0, audio = 0, profile = 1;
     for (int64_t pos = moov.start; pos < moov.end;) {
@@ -214,12 +224,12 @@ int TLInspectMP4(TLReadAt read, void *source, TLVideoInfo *info) {
             !box(read, source, desc.start+8, desc.end, &entry)) return TLBadMP4;
         if (!memcmp(entry.type, "mp4a", 4) && aac(read, source, entry)) audio = 1;
         if (memcmp(entry.type, "avc1", 4)) continue;
-        if (video || entry.end-entry.start < 78) return TLBadMP4;
+        if (!info || video || entry.end-entry.start < 78) return TLBadMP4;
         entry.start += 78;
         if (!child(read, source, entry, "avcC", &avcc)) return TLNoParameters;
         profile = configuration(read, source, avcc, info);
         if (profile < 0 && profile != TLBadProfile) return profile;
         video = 1;
     }
-    return !video ? TLNoVideo : !audio ? TLNoAudio : profile;
+    return info && !video ? TLNoVideo : !audio ? TLNoAudio : profile;
 }

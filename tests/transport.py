@@ -207,7 +207,7 @@ def check_profiles(transport, video, directory):
     probe(stream(first.replace(pps, b"\x68\xce"), len(pes)+1), -21)
     probe(stream(first.replace(pps, b""), len(pes)+1), -21)
 
-    def mp4(data, expected):
+    def mp4(data, expected, audio_only=False):
         offsets = []
 
         @read_at
@@ -219,9 +219,20 @@ def check_profiles(transport, video, directory):
             return 1
 
         info = VideoInfo(legacy=1)
-        status = transport.TLInspectMP4(receive, None, c.byref(info))
+        status = transport.TLInspectMP4(receive, None, None if audio_only else c.byref(info))
         assert status == expected, (status, expected, offsets)
         return info, offsets
+
+    for flags, expected in (("faststart", 1), ("use_metadata_tags", -23), ("frag_keyframe+empty_moov", -5)):
+        path = directory / "audio.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(directory / "audio.ts"),
+                        "-vn", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", flags,
+                        str(path)], check=True)
+        audio = path.read_bytes()
+        mp4(audio, expected, audio_only=True)
+        if expected == 1:
+            mp4(audio.replace(b"mp4a", b"enca"), -11, audio_only=True)
+            mp4(audio, -10)
 
     for flags in ("faststart", "use_metadata_tags", "frag_keyframe+empty_moov"):
         path = directory / "profile.mp4"
@@ -233,6 +244,7 @@ def check_profiles(transport, video, directory):
             mp4(data, -5)
             continue
         info, offsets = mp4(data, 1)
+        mp4(data, -23, audio_only=True)
         assert (info.width, info.height) == (320, 180)
         assert data.index(b"moov")-4 in offsets
         if flags == "faststart":

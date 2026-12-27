@@ -188,17 +188,40 @@ TLPlaylist *TLRefreshAudio(TLStream *stream) {
     return [list storeIndex] ? list : nil;
 }
 
+static int firstFrame(void *context, const void *data, int length) {
+    *(BOOL *)context = YES;
+    return 0;
+}
+
+int TLLoadAudioList(TLStream *stream, TLJob *job) {
+    int status = 0;
+    TLPlaylist *list = loadPlaylist(stream.audio ?: stream.url, stream.agent, job, YES, &status);
+    if (!list) return status;
+    NSDictionary *fields = [NSDictionary dictionaryWithObject:stream.agent forKey:@"User-Agent"];
+    TLHTTP *http = [TLHTTP open:[list URLForSequence:list.sequence] method:@"GET" headers:fields body:nil];
+    if (http.status != 200) return TLAudioHTTP;
+    SegmentReader reader = {http, job, 0, "unknown", NULL, 0};
+    BOOL found = NO;
+    status = TLExtractAAC(readBytes, &reader, firstFrame, &found);
+    if (!found) return status;
+    status = 1;
+    if (![list storeIndex]) return TLStorageFailed;
+    stream.audioList = list;
+    return status;
+}
+
 int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     int status = 0, audioStatus = 0;
     BOOL paired = stream.legacy && stream.audio;
     TLAudioPlaylist *worker = nil;
-    if (stream.audio) {
+    if (stream.audio && !stream.audioList) {
         worker = [[[TLAudioPlaylist alloc] init] autorelease];
         NSArray *parameters = [NSArray arrayWithObjects:stream.audio, stream.agent, job, nil];
         [NSThread detachNewThreadSelector:@selector(download:) toTarget:worker withObject:parameters];
     }
     TLPlaylist *video = loadPlaylist(stream.url, stream.agent, job, NO, &status);
-    TLPlaylist *audio = [worker waitForResult:&audioStatus];
+    TLPlaylist *audio = stream.audioList ?: [worker waitForResult:&audioStatus];
+    if (audio.ended) stream.audioList = audio;
     if (!video) return status;
     if (worker && !audio) return audioStatus;
     if ([job cancelled]) return TLTruncated;
@@ -220,7 +243,7 @@ int TLLoadPlaylists(TLStream *stream, TLJob *job) {
     }
     if (paired && !stream.audioFormat) {
         if (![audio storeIndex]) return TLBadPlaylist;
-    } else if (audio && ![audio renderAudioFormat:stream.audioFormat legacy:stream.legacy]) return TLBadPlaylist;
+    } else if (audio && !audio.body && ![audio renderAudioFormat:stream.audioFormat legacy:stream.legacy]) return TLBadPlaylist;
     stream.videoList = video;
     stream.audioList = audio;
     return 1;

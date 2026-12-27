@@ -8,6 +8,8 @@
     NSTimeInterval expires;
     BOOL legacy, needsTrackProbe, backgroundAudio;
     BOOL inspect, strictProfile, suspect;
+    BOOL directAudio;
+    double seconds;
     int audioFormat, height, bandwidth, requestedHeight;
     NSString *resolution, *rendition;
     NSString *codecs;
@@ -16,6 +18,8 @@
     TLPlaylist *videoList, *audioList;
 }
 @property(nonatomic,retain) NSURL *url, *audio;
+@property(nonatomic,assign) BOOL directAudio;
+@property(nonatomic,assign) double seconds;
 @property(nonatomic,copy) NSString *client, *agent, *format, *variant, *duration;
 @property(nonatomic,assign) NSTimeInterval expires;
 @property(nonatomic,assign) BOOL legacy, needsTrackProbe, backgroundAudio;
@@ -50,8 +54,14 @@ typedef enum { TLCompleted, TLDismissed, TLPlaybackError, TLPreloadExit, TLNetwo
 TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed);
 typedef enum { TLNoAudioFallback, TLOfferAudio, TLStartAudio } TLAudioFallback;
 TLAudioFallback TLChooseAudio(TLPlaybackOutcome outcome, BOOL armv6, BOOL available, BOOL automatic);
+NSArray *TLDirectAudio(TLJSON *json);
+BOOL TLPreloadAudio(int system, double seconds, BOOL live);
+BOOL TLCacheFits(int used, int length);
+BOOL TLTryRepair(TLPlaybackOutcome outcome, BOOL armv6, BOOL tried, BOOL configured);
+BOOL TLRepairRedirect(NSURL *from, NSURL *to);
 NSArray *TLPreferBaseline(NSArray *variants);
 NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy);
+NSArray *TLAudioVariants(NSString *master, NSURL *base);
 enum { TLTrackH264 = 1, TLTrackAAC = 2 };
 int TLTransportTracks(const unsigned char *bytes, NSUInteger length);
 NSString *TLSegmentHeaders(long long total, NSString *range, long long *start, long long *length);

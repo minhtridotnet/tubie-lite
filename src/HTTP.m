@@ -40,12 +40,12 @@ static TLJob *currentJob(void) {
     return [[[NSThread currentThread] threadDictionary] objectForKey:JobKey];
 }
 
-static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout) {
+static int connectTCP(mbedtls_net_context *net, const char *host, BOOL plain, BOOL *timeout) {
     struct addrinfo hints = {0}, *addresses = NULL;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
-    if (getaddrinfo(host, "443", &hints, &addresses)) return MBEDTLS_ERR_NET_UNKNOWN_HOST;
+    if (getaddrinfo(host, plain ? "80" : "443", &hints, &addresses)) return MBEDTLS_ERR_NET_UNKNOWN_HOST;
     int result = MBEDTLS_ERR_NET_CONNECT_FAILED;
     TLJob *job = currentJob();
     for (struct addrinfo *addr = addresses; addr && ![job cancelled]; addr = addr->ai_next) {
@@ -133,20 +133,26 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
 - (BOOL)connect {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     pthread_once(&initializeTLS, loadRoots);
-    if (!ready || ![[url scheme] isEqualToString:@"https"] || ![[url host] length] ||
-        [url user] || ([url port] && [[url port] intValue] != 443)) return NO;
+    BOOL plain = [[url scheme] isEqualToString:@"http"];
+    if ((!plain && (!ready || ![[url scheme] isEqualToString:@"https"])) || ![[url host] length] ||
+        [url user] || [url password] || ([url port] && [[url port] intValue] != (plain ? 80 : 443))) return NO;
     const char *host = [[url host] UTF8String];
-    if (mbedtls_ctr_drbg_seed(&random, mbedtls_entropy_func, &entropy, NULL, 0) ||
-        mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
-                                    MBEDTLS_SSL_PRESET_DEFAULT)) return NO;
-    mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&config, &roots, NULL);
-    mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
-    mbedtls_ssl_conf_read_timeout(&config, 15000);
-    if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host)) return NO;
-    int error = connectTCP(&socket, host, &timedOut);
+    if (!plain) {
+        if (mbedtls_ctr_drbg_seed(&random, mbedtls_entropy_func, &entropy, NULL, 0) ||
+            mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                        MBEDTLS_SSL_PRESET_DEFAULT)) return NO;
+        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&config, &roots, NULL);
+        mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
+        mbedtls_ssl_conf_read_timeout(&config, 15000);
+        if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host)) return NO;
+    }
+    int error = connectTCP(&socket, host, plain, &timedOut);
     if (error) {
         TLImportantLog(@"TCP failed code=%d elapsed=%ldms", error, TLMillisSince(start));
+        TLJob *job = currentJob();
+        if (job.action == TLTestRepair || job.action == TLRepair)
+            job.repairReport = [NSString stringWithFormat:@"Connection failed (%d)", error];
         return NO;
     }
     long tcp = TLMillisSince(start);
@@ -154,9 +160,19 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
     struct timeval timeout = { 15, 0 };
     setsockopt(socket.fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
     setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if (plain) {
+        setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        return YES;
+    }
     mbedtls_ssl_set_bio(&ssl, &socket, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
     error = mbedtls_ssl_handshake(&ssl);
-    if (error) TLImportantLog(@"TLS handshake failed code=%d verify=%u", error, (unsigned)mbedtls_ssl_get_verify_result(&ssl));
+    if (error) {
+        unsigned verify = (unsigned)mbedtls_ssl_get_verify_result(&ssl);
+        TLImportantLog(@"TLS handshake failed code=%d verify=%u", error, verify);
+        TLJob *job = currentJob();
+        if (job.action == TLTestRepair || job.action == TLRepair)
+            job.repairReport = [NSString stringWithFormat:@"TLS failed (%d), certificate flags %u", error, verify];
+    }
     TLLog(@"connect tcp=%ldms tls=%ldms code=%d verify=%u", tcp, TLMillisSince(start)-tcp,
           error, (unsigned)mbedtls_ssl_get_verify_result(&ssl));
     return error == 0;
@@ -165,7 +181,9 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
 - (BOOL)write:(NSData *)data {
     NSUInteger offset = 0;
     while (offset < [data length]) {
-        int n = mbedtls_ssl_write(&ssl, (const unsigned char *)[data bytes] + offset, [data length] - offset);
+        const unsigned char *bytes = (const unsigned char *)[data bytes] + offset;
+        int n = [[url scheme] isEqualToString:@"http"] ? (int)send(socket.fd, bytes, [data length]-offset, 0) :
+                mbedtls_ssl_write(&ssl, bytes, [data length]-offset);
         if (n <= 0) {
             TLImportantLog(@"TLS write failed code=%d", n);
             return NO;
@@ -179,7 +197,8 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
     if ([currentJob() cancelled]) return -1;
     if (cursor < available) return available - cursor;
     cursor = 0;
-    available = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
+    available = [[url scheme] isEqualToString:@"http"] ? (int)recv(socket.fd, buffer, sizeof(buffer), 0) :
+                mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
     if (available == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) available = 0;
     if (available < 0) TLImportantLog(@"TLS read failed code=%d", available);
     return available;
@@ -206,7 +225,8 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
 - (BOOL)request:(NSString *)method fields:(NSDictionary *)fields body:(NSData *)body {
     NSString *absolute = [url absoluteString];
     if ([absolute length] < 8 || [absolute rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]].location != NSNotFound) return NO;
-    NSRange slash = [absolute rangeOfString:@"/" options:0 range:NSMakeRange(8, [absolute length]-8)];
+    NSUInteger start = [[url scheme] isEqualToString:@"http"] ? 7 : 8;
+    NSRange slash = [absolute rangeOfString:@"/" options:0 range:NSMakeRange(start, [absolute length]-start)];
     NSString *path = slash.location == NSNotFound ? @"/" : [absolute substringFromIndex:slash.location];
     NSMutableString *head = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: %@\r\nAccept-Encoding: identity\r\n", method, path, [url host], keepAlive ? @"keep-alive" : @"close"];
     for (NSString *key in fields) {
@@ -277,7 +297,9 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
         TLLog(@"HTTP %@ status=%d headers=%ldms", method, http->status, TLMillisSince(start));
         NSString *location = [http->headers objectForKey:@"location"];
         if (http->status < 300 || http->status >= 400 || !location || body) return [http autorelease];
-        target = [[NSURL URLWithString:location relativeToURL:target] absoluteURL];
+        NSURL *next = [[NSURL URLWithString:location relativeToURL:target] absoluteURL];
+        target = TLRepairRedirect(target, next) ? next : nil;
+        if (!target) TLImportantLog(@"HTTP redirect rejected");
         [http release];
     }
     return nil;
@@ -346,7 +368,7 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL *timeout)
         NSString *location = [http.headers objectForKey:@"location"];
         if (!location) return nil;
         NSURL *next = [[NSURL URLWithString:location relativeToURL:target] absoluteURL];
-        return [self open:next method:@"GET" headers:fields body:nil];
+        return TLRepairRedirect(target, next) ? [self open:next method:@"GET" headers:fields body:nil] : nil;
     }
     return http;
 }

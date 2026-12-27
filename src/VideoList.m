@@ -39,6 +39,14 @@ BOOL TLVideoID(NSString *value) {
             [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"] invertedSet]].location == NSNotFound;
 }
 
+NSString *TLCategory(TLJSON *json, int node) {
+    int micro = [json field:@"playerMicroformatRenderer" in:[json field:@"microformat" in:node]];
+    NSString *category = [json string:[json field:@"category" in:(micro ?: node)]];
+    NSString *identifier = [json string:[json field:@"categoryId" in:node]];
+    if ([identifier isEqualToString:@"10"] || [category isEqualToString:@"Music"]) return @"Music";
+    return category ?: identifier;
+}
+
 NSString *TLDuration(NSString *seconds) {
     if (![seconds length] || [seconds length] > 9 ||
         [seconds rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location != NSNotFound)
@@ -181,7 +189,7 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
             NSString *channel = [j string:[j find:@"browseId" in:byline]] ?: @"";
             [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:videoID, @"id", name, @"title",
                 [j text:byline], @"author", channel, @"channel", videoDuration(j, node) ?: @"", @"duration",
-                [NSNumber numberWithBool:marked || filter == TLShortsOnly], @"short", nil]];
+                [NSNumber numberWithBool:marked || filter == TLShortsOnly], @"short", TLCategory(j, node), @"category", nil]];
             [seen addObject:videoID];
             return;
         }

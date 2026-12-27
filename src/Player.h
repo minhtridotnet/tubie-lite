@@ -18,6 +18,8 @@ BOOL TLBackgroundEnabled(void);
 @interface TLPlayer : UIView <TLListeningDelegate> {
     MPMoviePlayerController *movie, *audioMovie;
     TLListening *listening;
+    TLAudioCache *cache;
+    BOOL idleChanged, oldIdle;
     UIImageView *audioArt;
     BOOL wantsPlayback, resumeInBackground, suspended, wasFullscreen, customFullscreen;
     NSTimeInterval position;
@@ -35,9 +37,12 @@ BOOL TLBackgroundEnabled(void);
     BOOL inlinePlayer, seeking, fullscreen, ready, audioActive;
     NSTimeInterval started;
 }
-- (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target;
-- (BOOL)startAudio:(TLStream *)source video:(NSString *)video image:(UIImage *)image delegate:(id<TLPlayerDelegate>)target;
+- (BOOL)start:(TLStream *)source video:(NSString *)video position:(double)seconds paused:(BOOL)paused delegate:(id<TLPlayerDelegate>)target;
+- (BOOL)startAudio:(TLStream *)source video:(NSString *)video image:(UIImage *)image position:(double)seconds paused:(BOOL)paused delegate:(id<TLPlayerDelegate>)target;
 - (BOOL)audioOnly;
+- (double)playbackPosition;
+- (void)discardCache;
+- (BOOL)cachedAudio;
 - (void)setAudioImage:(UIImage *)image;
 - (void)stop;
 - (void)clearConnections;

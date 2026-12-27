@@ -35,6 +35,11 @@ static int fill(MP4Reader *reader, long long start, int length) {
         valid = [returned hasPrefix:expected];
     }
     if (valid && !start) reader->stream.url = http.url;
+    if (!start && [reader->stream.client isEqualToString:@"TubeRepair"]) {
+        if (http) reader->job.repairReport = [NSString stringWithFormat:@"HTTP %d", http.status];
+        else if (!reader->job.repairReport) reader->job.repairReport = @"Connection or redirect failed";
+        TLImportantLog(@"TubeRepair probe %@", reader->job.repairReport);
+    }
     TLLog(@"media probe HTTP=%d offset=%lld bytes=%d valid=%d", http.status, start, reader->used, valid);
     [pool drain];
     return valid && reader->used;
@@ -55,8 +60,14 @@ int TLProbeDirect(TLStream *stream, TLJob *job, BOOL repair) {
     if (!fill(&reader, 0, stream.inspect ? 4096 : 1024)) return TLVideoHTTP;
     NSData *prefix = [NSData dataWithBytes:reader.bytes length:reader.used];
     int type = TLRepairFormat(prefix);
+    if (repair) {
+        NSString *format = type == TLDirectMP4 ? @"MP4" : type ? @"HLS" : @"Unknown format";
+        job.repairReport = [NSString stringWithFormat:@"%@ - %@", job.repairReport, format];
+        TLImportantLog(@"TubeRepair response %@", job.repairReport);
+    }
     if (repair && (type == TLMasterHLS || type == TLMediaHLS)) return type;
     if (type != TLDirectMP4) return TLUnknownContainer;
+    if (stream.directAudio) return TLInspectMP4(readAt, &reader, NULL);
     if (stream.inspect) {
         TLVideoInfo info = {.legacy=stream.strictProfile};
         int status = TLInspectMP4(readAt, &reader, &info);

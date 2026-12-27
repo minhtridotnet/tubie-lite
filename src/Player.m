@@ -176,6 +176,34 @@ BOOL TLBackgroundEnabled(void) {
     audioActive = activateAudio();
 }
 
+- (void)discardCache {
+    [cache cancel];
+    [cache release];
+    cache = nil;
+}
+
+- (BOOL)cachedAudio {
+    return [cache complete];
+}
+
+- (double)playbackPosition {
+    double time = listening ? listening.position : movie.currentPlaybackTime;
+    return isfinite(time) && time > 0 ? time : 0;
+}
+
+- (void)updateIdleTimer {
+    UIApplication *application = [UIApplication sharedApplication];
+    BOOL awake = listening && wantsPlayback && !suspended;
+    if (awake && !idleChanged) {
+        oldIdle = application.idleTimerDisabled;
+        application.idleTimerDisabled = YES;
+        idleChanged = YES;
+    } else if (!awake && idleChanged) {
+        application.idleTimerDisabled = oldIdle;
+        idleChanged = NO;
+    }
+}
+
 - (BOOL)audioOnly {
     return listening != nil;
 }
@@ -184,15 +212,18 @@ BOOL TLBackgroundEnabled(void) {
     audioArt.image = image;
 }
 
-- (BOOL)startAudio:(TLStream *)source video:(NSString *)video image:(UIImage *)image delegate:(id<TLPlayerDelegate>)target {
-    if (!source.videoList) return NO;
+- (BOOL)startAudio:(TLStream *)source video:(NSString *)video image:(UIImage *)image position:(double)seconds paused:(BOOL)paused delegate:(id<TLPlayerDelegate>)target {
+    if (!source.videoList && !source.audioList && !source.directAudio) return NO;
     [self prepare:source video:video delegate:target];
     if (!audioActive) {
         [self stop];
         return NO;
     }
-    wantsPlayback = inlinePlayer = YES;
-    listening = [[TLListening alloc] initWithStream:source position:0 delegate:self];
+    inlinePlayer = YES;
+    wantsPlayback = !paused;
+    if (![cache reusable]) [self discardCache];
+    if (!cache) cache = [[TLAudioCache alloc] initWithStream:source];
+    listening = [[TLListening alloc] initWithStream:source position:seconds cache:cache delegate:self];
     audioArt = [[[UIImageView alloc] initWithFrame:self.bounds] autorelease];
     audioArt.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     audioArt.contentMode = UIViewContentModeScaleAspectFill;
@@ -201,7 +232,7 @@ BOOL TLBackgroundEnabled(void) {
     [self addSubview:audioArt];
     [self buildControls];
     [self stateChanged:nil];
-    [listening startPaused:NO];
+    [listening startPaused:paused];
     TLImportantLog(@"audio only video=%@ client=%@ separate=%d", video, source.client, source.audioList != nil);
     return YES;
 }
@@ -225,7 +256,8 @@ BOOL TLBackgroundEnabled(void) {
     [target playbackEnded:status ? TLAudioError : TLCompleted];
 }
 
-- (BOOL)start:(TLStream *)source video:(NSString *)video delegate:(id<TLPlayerDelegate>)target {
+- (BOOL)start:(TLStream *)source video:(NSString *)video position:(double)seconds paused:(BOOL)paused delegate:(id<TLPlayerDelegate>)target {
+    [self discardCache];
     [self prepare:source video:video delegate:target];
     proxy = [[TLProxy alloc] init];
     BOOL legacyPlayer = ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
@@ -244,7 +276,9 @@ BOOL TLBackgroundEnabled(void) {
     inlinePlayer = [movie respondsToSelector:@selector(view)];
     TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
     if (inlinePlayer) {
-        wantsPlayback = YES;
+        wantsPlayback = !paused;
+        if (seconds > 0 && ![stream.duration isEqualToString:@"Live"]) movie.initialPlaybackTime = seconds;
+        if (paused) movie.shouldAutoplay = NO;
         customFullscreen = [[NSUserDefaults standardUserDefaults] boolForKey:@"CustomFullscreen"];
         if (TLBackgroundSupported() && [movie respondsToSelector:@selector(setUseApplicationAudioSession:)])
             movie.useApplicationAudioSession = YES;
@@ -265,7 +299,8 @@ BOOL TLBackgroundEnabled(void) {
     } else {
         [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
-    [movie play];
+    if (paused && inlinePlayer) [movie prepareToPlay];
+    else [movie play];
     return YES;
 }
 
@@ -360,6 +395,7 @@ static NSError *playbackError(NSNotification *note) {
         wantsPlayback = YES;
         [self markReady];
     } else if (movie.playbackState == MPMoviePlaybackStatePaused && note) wantsPlayback = NO;
+    [self updateIdleTimer];
     [delegate playbackStateChanged];
     [playButton setImage:TLPlaybackIcon(playing ? TLPauseIcon : TLPlayIcon) forState:UIControlStateNormal];
     [timer invalidate];
@@ -420,7 +456,8 @@ static NSError *playbackError(NSNotification *note) {
     }
     [listening stop];
     [listening release];
-    listening = [[TLListening alloc] initWithStream:stream position:seconds delegate:self];
+    if (![cache reusable]) [self discardCache];
+    listening = [[TLListening alloc] initWithStream:stream position:seconds cache:cache delegate:self];
     [listening startPaused:!wantsPlayback];
 }
 
@@ -511,7 +548,7 @@ static NSError *playbackError(NSNotification *note) {
 - (NSString *)statistics {
     if (!stream && !lastStats) return @"Start playback to see stream statistics.";
     return lastStats ?: [NSString stringWithFormat:@"%@\n%@\n%@\n%@\nLast error: %@", videoID, stream.client,
-                         listening ? @"Audio Only (AAC)" : stream.format, listening ? clockText(listening.position) : [proxy statistics], lastError ?: @"No code reported"];
+                         listening ? (stream.directAudio ? stream.format : @"Audio Only (AAC)") : stream.format, listening ? [NSString stringWithFormat:@"%@%@", clockText(listening.position), [cache complete] ? @" - Cached" : @""] : [proxy statistics], lastError ?: @"No code reported"];
 }
 
 - (void)showStats {
@@ -567,6 +604,8 @@ static NSError *playbackError(NSNotification *note) {
 - (void)enterBackground {
     if (listening) {
         if (!TLBackgroundEnabled() && wantsPlayback) [self togglePlay];
+        suspended = YES;
+        [self updateIdleTimer];
         [timer invalidate];
         timer = nil;
         return;
@@ -621,6 +660,8 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)becomeActive {
     if (listening) {
+        suspended = NO;
+        if (wantsPlayback) [self markReady];
         [self stateChanged:nil];
         return;
     }
@@ -668,6 +709,7 @@ static NSError *playbackError(NSNotification *note) {
     [movie release];
     movie = nil;
     [listening stop];
+    [self updateIdleTimer];
     if (audioActive) {
         OSStatus result = AudioSessionSetActive(FALSE);
         TLImportantLog(@"audio deactivate=%ld", (long)result);
@@ -697,6 +739,7 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)dealloc {
     [self stop];
+    [self discardCache];
     [lastStats release];
     [lastError release];
     [videoID release];

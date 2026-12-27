@@ -45,12 +45,6 @@ static void alert(NSString *message) {
     [view show];
 }
 
-static void playbackAlert(NSString *message) {
-    UIAlertView *view = [[[UIAlertView alloc] initWithTitle:@"Cannot Play Video" message:message
-                        delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
-    [view show];
-}
-
 static UIImage *placeholder(void) {
     static UIImage *image;
     if (!image) {
@@ -82,14 +76,19 @@ static NSArray *destinations(void) {
     NSMutableArray *previousPages;
     NSMutableDictionary *images, *loading;
     NSMutableArray *imageOrder;
-    TLJob *request, *playback, *posterJob;
+    TLJob *request, *playback, *posterJob, *verification;
     UIImage *smallImage;
     TLPlayer *player;
     UIImageView *poster;
     UISearchBar *search;
     BOOL searchIncludesShorts;
     UIButton *play, *audioButton;
-    TLStream *prepared;
+    TLStream *prepared, *videoBackup;
+    UIView *shade;
+    UILabel *failureLabel;
+    NSString *failureText;
+    BOOL musicOnly, modeOverride, switchPaused, repairTried;
+    double switchTime;
     UIActivityIndicatorView *spinner, *playSpinner;
     UILabel *message;
     UIButton *retryButton;
@@ -188,6 +187,8 @@ static UIImage *tabImage(NSString *title) {
 - (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry;
 - (void)resetPlayback;
 - (void)startPrepared;
+- (void)switchMode;
+- (void)setFailure:(NSString *)text;
 - (void)restorePoster;
 - (void)openVideo:(NSDictionary *)item;
 - (void)fillGrid:(TLGridCell *)cell path:(NSIndexPath *)path;
@@ -268,8 +269,9 @@ static UIImage *tabImage(NSString *title) {
 
 @implementation TLPage
 - (id)initWithPage:(Page)kind title:(NSString *)title value:(NSString *)value {
-    if ((self = [super initWithStyle:kind == Settings ? UITableViewStyleGrouped : UITableViewStylePlain])) {
+    if ((self = [super initWithStyle:kind == Settings || kind == About ? UITableViewStyleGrouped : UITableViewStylePlain])) {
         page = kind;
+        musicOnly = [defaults() boolForKey:@"MusicOnly"];
         self.title = title;
         input = [value copy];
         images = [[NSMutableDictionary alloc] init];
@@ -286,6 +288,7 @@ static UIImage *tabImage(NSString *title) {
         smallImage = [image retain];
         video = [item mutableCopy];
         firstAppearance = YES;
+        audioMode = [defaults() boolForKey:@"AudioOnly"];
     }
     return self;
 }
@@ -299,6 +302,10 @@ static UIImage *tabImage(NSString *title) {
     [smallImage release];
     [posterJob cancel];
     [posterJob release];
+    [verification cancel];
+    [verification release];
+    [videoBackup release];
+    [failureText release];
     [items release];
     [currentPage release];
     [previousPages release];
@@ -324,6 +331,9 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)cancelRequest {
+    [verification cancel];
+    [verification release];
+    verification = nil;
     [request cancel];
     [request release];
     request = nil;
@@ -347,7 +357,14 @@ static UIImage *tabImage(NSString *title) {
     [currentPage release];
     currentPage = batch;
     if (changingPage) [self clearImages];
-    [self setItems:[batch items]];
+    [verification cancel];
+    [verification release];
+    verification = nil;
+    if (musicOnly && batch) {
+        [self setItems:[NSArray array]];
+        verification = [[TLJob verify:[batch items] delegate:self] retain];
+        if (page != Detail) [self showStatus:@"Checking music categories\u2026" loading:YES retry:NO];
+    } else [self setItems:[batch items]];
 
     if (changingPage && page == Detail && [self.tableView numberOfRowsInSection:1]) {
         [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:1]
@@ -356,7 +373,7 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)loadNextPage {
-    if (request || ![currentPage hasNext]) return;
+    if (request || verification || ![currentPage hasNext]) return;
     TLVideoPage *local = [currentPage nextLocalPage];
     if (local) {
         [self showPage:local forward:YES];
@@ -547,6 +564,7 @@ static UIImage *tabImage(NSString *title) {
 
 - (void)resetLoop {
     loop = NO;
+    if (!starting) [player discardCache];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -554,12 +572,35 @@ static UIImage *tabImage(NSString *title) {
     visible = YES;
     [app() showPanel:self];
     TLLog(@"screen appear page=%@", pageName(page));
-    if (page == Local) [self setItems:library(input)];
+    BOOL filter = [defaults() boolForKey:@"MusicOnly"];
+    if (filter != musicOnly && (page == Browse || page == Search || page == Shorts || page == Detail)) {
+        [self cancelRequest];
+        [self resetPages];
+        [self clearImages];
+        [self setItems:nil];
+    }
+    musicOnly = filter;
+    if (page == Local) {
+        [self clearImages];
+        [self resetPages];
+        if ([input isEqualToString:Channels]) [self setItems:library(input)];
+        else [self showPage:[[[TLVideoPage alloc] initWithVideos:library(input) offset:0 continuation:nil] autorelease] forward:NO];
+        if ([input isEqualToString:History]) {
+            self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithBarButtonSystemItem:
+                UIBarButtonSystemItemTrash target:self action:@selector(clearHistory)] autorelease];
+            self.navigationItem.rightBarButtonItem.enabled = [library(History) count] > 0;
+        }
+    }
     else if (page == Settings) [self.tableView reloadData];
     else if (page == Search && ![search.text length]) [self showRecentSearches];
     else if (page == Search && [query length] && searchIncludesShorts != [defaults() boolForKey:@"ShowShortsInSearch"])
         [self load:TLSearch value:query];
     else if (page == Detail) {
+        if (!modeOverride && !starting && !replay && !unavailable && audioMode != [defaults() boolForKey:@"AudioOnly"]) {
+            audioMode = [defaults() boolForKey:@"AudioOnly"];
+            [prepared release];
+            prepared = nil;
+        }
         [self layoutDetail];
         if (hiddenPlayback) {
             hiddenPlayback = NO;
@@ -595,7 +636,12 @@ static UIImage *tabImage(NSString *title) {
     [app() hidePanel:self];
     TLLog(@"screen leave page=%@", pageName(page));
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    BOOL interrupted = verification != nil;
     [self cancelRequest];
+    if (interrupted && currentPage) {
+        [self resetPages];
+        [self setItems:nil];
+    }
     [search resignFirstResponder];
     [popover dismissPopoverAnimated:NO];
     if (page == Detail && starting && (TLBackgroundEnabled() || [player audioOnly])) {
@@ -615,6 +661,8 @@ static UIImage *tabImage(NSString *title) {
     [player release];
     player = nil;
     poster = nil;
+    shade = nil;
+    failureLabel = nil;
     play = audioButton = nil;
     playSpinner = nil;
     spinner = nil;
@@ -727,6 +775,17 @@ static UITextField *searchFieldInView(UIView *view) {
     poster.clipsToBounds = YES;
     poster.image = smallImage ?: placeholder();
     [header addSubview:poster];
+    shade = [[[UIView alloc] initWithFrame:poster.frame] autorelease];
+    shade.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+    shade.userInteractionEnabled = NO;
+    [header addSubview:shade];
+    failureLabel = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+    failureLabel.textAlignment = UITextAlignmentCenter;
+    failureLabel.backgroundColor = [UIColor clearColor];
+    failureLabel.textColor = [UIColor whiteColor];
+    failureLabel.font = [UIFont boldSystemFontOfSize:16];
+    failureLabel.numberOfLines = 2;
+    [shade addSubview:failureLabel];
     play = [UIButton buttonWithType:UIButtonTypeRoundedRect];
     play.frame = CGRectMake(75, 68, 170, 44);
     play.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
@@ -768,8 +827,12 @@ static UITextField *searchFieldInView(UIView *view) {
     CGFloat height = MIN(width * 9/16, pad() ? 400 : 240);
     [player refreshInlineFrame:CGRectMake(0, 0, width, height)];
     poster.frame = CGRectMake(0, 0, width, height);
+    shade.frame = poster.frame;
+    shade.hidden = !unavailable || play.hidden;
+    failureLabel.text = failureText;
+    failureLabel.frame = CGRectMake(10, height/2-70, width-20, 44);
     audioButton.hidden = !offerAudio || play.hidden;
-    CGFloat middle = width/2, y = height/2-22;
+    CGFloat middle = width/2, y = height/2-(shade.hidden ? 22 : 12);
     play.frame = audioButton.hidden ? CGRectMake(middle-85, y, 170, 44) : CGRectMake(middle-123, y, 104, 44);
     audioButton.frame = CGRectMake(middle-9, y, 132, 44);
     playSpinner.center = CGPointMake(middle, height/2);
@@ -806,11 +869,13 @@ static UITextField *searchFieldInView(UIView *view) {
 }
 
 - (void)actions {
-    NSArray *titles = [NSArray arrayWithObjects:
+    NSMutableArray *titles = [NSMutableArray arrayWithObjects:
         [self containsItemIn:Later field:@"id"] ? @"Watch Later ?" : @"Watch Later",
         [self containsItemIn:Channels field:@"channel"] ? @"Subscribe ?" : @"Subscribe",
         [player statsVisible] ? @"Stats for Nerds ?" : @"Stats for Nerds",
         loop ? @"Loop ?" : @"Loop", nil];
+    if ([MPMoviePlayerController instancesRespondToSelector:@selector(view)])
+        [titles addObject:audioMode ? @"Switch to Video" : @"Switch to Audio Only"];
     if (pad()) {
         if (!popover) {
             UIViewController *content = [[[UIViewController alloc] init] autorelease];
@@ -823,7 +888,7 @@ static UITextField *searchFieldInView(UIView *view) {
                 [content.view addSubview:button];
             }
             popover = [[UIPopoverController alloc] initWithContentViewController:content];
-            popover.popoverContentSize = CGSizeMake(240, 200);
+            popover.popoverContentSize = CGSizeMake(240, 16+46*[titles count]);
         }
         for (UIButton *button in popover.contentViewController.view.subviews)
             if ([button isKindOfClass:[UIButton class]])
@@ -851,6 +916,7 @@ static UITextField *searchFieldInView(UIView *view) {
         else alert(@"Channel information is unavailable.");
     } else if (index == 2) [player showStats];
     else if (index == 3) loop = !loop;
+    else if (index == 4 && [MPMoviePlayerController instancesRespondToSelector:@selector(view)]) [self switchMode];
 }
 
 - (void)updatePlayTitle {
@@ -870,6 +936,9 @@ static UITextField *searchFieldInView(UIView *view) {
     [playback release];
     playback = nil;
     [player stop];
+    [player discardCache];
+    switchTime = 0;
+    switchPaused = NO;
     starting = NO;
     playWhenReady = NO;
     if (!prepared) retry = retried = NO;
@@ -883,7 +952,8 @@ static UITextField *searchFieldInView(UIView *view) {
     if (starting) return;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(restorePoster) object:nil];
     [app() activatePage:self];
-    audioMode = replay && audioMode;
+    if (!replay && !modeOverride && !unavailable) audioMode = [defaults() boolForKey:@"AudioOnly"];
+    repairTried = [prepared.client isEqualToString:@"TubeRepair"];
     replay = NO;
     retry = retried = NO;
     if (unavailable) {
@@ -891,11 +961,11 @@ static UITextField *searchFieldInView(UIView *view) {
         prepared = nil;
     }
     offerAudio = NO;
-    if (prepared && prepared.requestedHeight != TLResolution()) {
+    if (!audioMode && prepared && prepared.requestedHeight != TLResolution()) {
         [prepared release];
         prepared = nil;
     }
-    if (!prepared || prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
+    if (!prepared || (prepared.expires <= [NSDate timeIntervalSinceReferenceDate] + 10 && ![player cachedAudio])) {
         playWhenReady = YES;
         [self resolve];
     } else [self startPrepared];
@@ -906,7 +976,10 @@ static UITextField *searchFieldInView(UIView *view) {
     unavailable = NO;
     audioButton.hidden = YES;
     BOOL live = [[video objectForKey:@"duration"] isEqualToString:@"Live"];
-    playback = [[TLJob play:input live:live retry:retry candidates:retry ? prepared.alternatives : nil delegate:self] retain];
+    shade.hidden = YES;
+    if (audioMode) playback = [[TLJob audio:input live:live fallback:videoBackup
+        hlsOnly:prepared.directAudio delegate:self] retain];
+    else playback = [[TLJob play:input live:live retry:retry candidates:retry ? prepared.alternatives : nil delegate:self] retain];
     [prepared release];
     prepared = nil;
     play.hidden = YES;
@@ -922,8 +995,12 @@ static UITextField *searchFieldInView(UIView *view) {
     poster.hidden = YES;
     [playSpinner startAnimating];
     retry = prepared.variant != nil;
-    BOOL started = audioMode ? [player startAudio:prepared video:input image:poster.image delegate:self] :
-                               [player start:prepared video:input delegate:self];
+    shade.hidden = YES;
+    BOOL started = audioMode ? [player startAudio:prepared video:input image:poster.image position:switchTime paused:switchPaused delegate:self] :
+                               [player start:prepared video:input position:switchTime paused:switchPaused delegate:self];
+    switchTime = 0;
+    switchPaused = NO;
+    if (started && ![player playing]) [playSpinner stopAnimating];
     if (!started) [self playbackEnded:audioMode ? TLAudioError : TLNetworkError];
 }
 
@@ -940,12 +1017,43 @@ static UITextField *searchFieldInView(UIView *view) {
     if (loop && replay && visible && ![app() backgrounded]) [self start];
 }
 
+- (void)switchMode {
+    BOOL resume = starting || playWhenReady;
+    BOOL wasFailed = unavailable;
+    switchTime = starting ? [player playbackPosition] : 0;
+    switchPaused = starting && ![player playing];
+    [player stop];
+    [player discardCache];
+    [playback cancel];
+    [playback release];
+    playback = nil;
+    starting = replay = unavailable = offerAudio = retry = retried = NO;
+    modeOverride = YES;
+    audioMode = !audioMode;
+    if (audioMode && prepared.videoList && (!videoBackup || ![prepared.client isEqualToString:@"TubeRepair"])) {
+        [videoBackup release];
+        videoBackup = [prepared retain];
+    }
+    [prepared release];
+    prepared = nil;
+    if (!audioMode && !wasFailed && videoBackup.expires > [NSDate timeIntervalSinceReferenceDate]+10 &&
+        videoBackup.requestedHeight == TLResolution()) prepared = [videoBackup retain];
+    playWhenReady = resume;
+    poster.hidden = NO;
+    if (resume) [self start];
+    else if (prepared) [self restorePoster];
+    else [self resolve];
+}
+
 - (void)startAudio {
-    if (starting || !prepared.videoList) return;
-    [app() activatePage:self];
-    audioMode = YES;
-    replay = NO;
-    [self startPrepared];
+    if (starting || audioMode) return;
+    playWhenReady = YES;
+    [self switchMode];
+}
+
+- (void)setFailure:(NSString *)text {
+    [failureText release];
+    failureText = [text copy];
 }
 
 - (void)restorePoster {
@@ -963,17 +1071,32 @@ static UITextField *searchFieldInView(UIView *view) {
     BOOL failed = outcome == TLPlaybackError;
     BOOL ambiguous = outcome == TLPreloadExit;
     if (failed) TLRejectStream(input, prepared, TLBadVideo);
+    if (outcome == TLAudioError) {
+        [player discardCache];
+        if (prepared.directAudio && visible && ![app() backgrounded]) {
+            playWhenReady = YES;
+            [self resolve];
+            return;
+        }
+    }
     replay = outcome == TLCompleted;
     unavailable = failed || ambiguous || outcome == TLNetworkError || outcome == TLAudioError;
-    TLAudioFallback fallback = TLChooseAudio(outcome, TLArmv6(), prepared.videoList != nil,
+    BOOL repair = [prepared.client isEqualToString:@"TubeRepair"];
+    BOOL hasRepair = !repair && [[defaults() stringForKey:@"TubeRepairURL"] length];
+    if (TLTryRepair(outcome, TLArmv6(), repairTried, hasRepair) && visible && ![app() backgrounded]) {
+        repairTried = YES;
+        playWhenReady = YES;
+        playback = [[TLJob start:TLRepair input:input delegate:self] retain];
+        [playSpinner startAnimating];
+        return;
+    }
+    TLAudioFallback fallback = TLChooseAudio(outcome, TLArmv6(), prepared.videoList || videoBackup.videoList,
                                              [defaults() boolForKey:@"AutoAudio"]);
     offerAudio = fallback != TLNoAudioFallback;
     if (fallback == TLStartAudio && visible && ![app() backgrounded]) {
         [self startAudio];
         return;
     }
-    BOOL repair = [prepared.client isEqualToString:@"TubeRepair"];
-    BOOL hasRepair = !repair && [[defaults() stringForKey:@"TubeRepairURL"] length];
     if (failed && !TLArmv6() && visible && ![app() backgrounded] &&
         ((!retried && ([prepared.alternatives count] || (!retry && !repair))) || hasRepair)) {
         if (retried || (retry && ![prepared.alternatives count])) prepared.alternatives = [NSArray array];
@@ -983,25 +1106,35 @@ static UITextField *searchFieldInView(UIView *view) {
         return;
     }
     [app() endPage:self];
+    NSString *error = nil;
+    if (failed) error = @"This device could not play the video.";
+    if (ambiguous) error = @"Playback stopped before loading.";
+    if (outcome == TLNetworkError) error = @"The video stream was interrupted.";
+    if (outcome == TLAudioError) error = @"The audio could not be played.";
+    [self setFailure:error];
     [self restorePoster];
     // The system player sometimes finishes its fullscreen transition after the notification.
     [self performSelector:@selector(restorePoster) withObject:nil afterDelay:0.35];
     if (replay && loop && visible && ![app() backgrounded])
         [self performSelector:@selector(restartLoop) withObject:nil afterDelay:0.4];
-    NSString *messageText = nil;
-    if (failed) messageText = offerAudio ? @"This device could not play the video. You can retry or listen to the audio."
-                                       : @"The video could not be played. Please try again.";
-    if (outcome == TLNetworkError) messageText = @"The video stream was interrupted. Please try again.";
-    if (outcome == TLAudioError) messageText = @"The audio could not be played. Please try again.";
-    if (messageText && visible && ![app() backgrounded])
-        [self performSelector:@selector(showPlaybackError:) withObject:messageText afterDelay:0.35];
 }
 
-- (void)showPlaybackError:(NSString *)text {
-    if (visible && unavailable && !starting && ![app() backgrounded]) playbackAlert(text);
+- (void)job:(TLJob *)job verified:(NSDictionary *)item {
+    if (job != verification || !visible) return;
+    if (![items count]) [self showStatus:nil loading:NO retry:NO];
+    [self setItems:[items arrayByAddingObject:item]];
 }
 
 - (void)job:(TLJob *)job finished:(id)result {
+    if (job == verification) {
+        [verification release];
+        verification = nil;
+        [self showStatus:nil loading:NO retry:NO];
+        [self.tableView reloadData];
+        if (![items count] && ![currentPage hasNext] && page != Detail)
+            [self showStatus:@"No music videos found" loading:NO retry:NO];
+        return;
+    }
     if (job == posterJob) {
         [posterJob release];
         posterJob = nil;
@@ -1049,11 +1182,24 @@ static UITextField *searchFieldInView(UIView *view) {
         return;
     }
     if (job == playback) {
+        TLAction kind = job.action;
         int failure = job.playbackFailure;
         [playback release];
         playback = nil;
+        if (kind == TLRepair && !result) {
+            starting = YES;
+            playWhenReady = NO;
+            [self playbackEnded:TLPlaybackError];
+            return;
+        }
+        if (kind == TLRepair && prepared.videoList) {
+            [videoBackup release];
+            videoBackup = [prepared retain];
+        }
+        [prepared release];
         prepared = [result retain];
         if (prepared) {
+            if ([prepared.client isEqualToString:@"TubeRepair"]) repairTried = YES;
             TLImportantLog(@"stream selected video=%@ client=%@ format=%@", input, prepared.client, prepared.format);
             if ([prepared.duration length]) {
                 [video setObject:prepared.duration forKey:@"duration"];
@@ -1066,15 +1212,18 @@ static UITextField *searchFieldInView(UIView *view) {
             [playSpinner stopAnimating];
             play.hidden = NO;
             [play setTitle:prepared ? @"Play" : @"Retry" forState:UIControlStateNormal];
+            [self layoutDetail];
             if (!prepared) {
                 unavailable = YES;
                 TLImportantLog(@"stream unavailable video=%@ reason=%s", input, failure ? TLPairResult(failure) : "no compatible rendition");
                 NSString *reason = failure ?
                     [NSString stringWithFormat:@"Unable to play this video (%s).", TLPairResult(failure)] :
                     @"No compatible video with sound is available. Please try again.";
-                if (failure == TLQualityUnavailable)
+                if (audioMode) reason = @"No compatible audio is available.";
+                else if (failure == TLQualityUnavailable)
                     reason = [NSString stringWithFormat:@"%dp is unavailable for this video.", TLResolution()];
-                if (visible && ![app() backgrounded]) playbackAlert(reason);
+                [self setFailure:reason];
+                [self updatePlayTitle];
                 playWhenReady = NO;
             }
         }
@@ -1106,7 +1255,7 @@ static UITextField *searchFieldInView(UIView *view) {
     } else {
         if (action == TLFeed || action == TLSearch || action == TLShorts) [self showPage:result forward:NO];
         else [self setItems:result];
-        if (![items count] && ![currentPage hasNext] && action != TLSuggest) {
+        if (!verification && ![items count] && ![currentPage hasNext] && action != TLSuggest) {
             NSString *text = !result ? @"Could not load" : page == Comments ? @"No comments available" : @"No videos available";
             [self showStatus:text loading:NO retry:YES];
         }
@@ -1120,7 +1269,7 @@ static UITextField *searchFieldInView(UIView *view) {
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     if (page == Detail && section == 0) return 1;
     if (showingRecent && [items count]) return [items count]+1;
-    return [self videoRowCount] + ([previousPages count] ? 1 : 0) + ([currentPage hasNext] ? 1 : 0);
+    return [self videoRowCount] + ([previousPages count] ? 1 : 0) + ([currentPage hasNext] && !verification ? 1 : 0);
 }
 
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
@@ -1315,8 +1464,24 @@ static UITextField *searchFieldInView(UIView *view) {
     if ([key isEqualToString:@"BackgroundPlayback"]) [app() refreshPlayback];
 }
 
+- (void)clearHistory {
+    UIAlertView *prompt = [[[UIAlertView alloc] initWithTitle:@"Clear all History?"
+        message:@"This removes every video from History, including other pages."
+        delegate:self cancelButtonTitle:@"Cancel" otherButtonTitles:@"Clear All", nil] autorelease];
+    [prompt show];
+}
+
 - (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)index {
     if (index == alertView.cancelButtonIndex) return;
+    if (page == Local && [input isEqualToString:History]) {
+        [self cancelRequest];
+        [self resetPages];
+        [self clearImages];
+        [defaults() removeObjectForKey:History];
+        [self setItems:nil];
+        self.navigationItem.rightBarButtonItem.enabled = NO;
+        return;
+    }
     [defaults() removeObjectForKey:RecentSearches];
     if (showingRecent) [self showRecentSearches];
 }
