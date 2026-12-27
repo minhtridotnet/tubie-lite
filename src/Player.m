@@ -24,10 +24,85 @@ enum {
 - (void)markReady;
 - (void)stateChanged:(NSNotification *)note;
 - (void)toggleFullscreen;
+- (void)toggleControls;
+- (void)skipSeconds:(int)seconds;
+- (void)pinchScale:(CGFloat)scale;
+@end
+
+// A touch surface also works on iPhone OS 3.1, before gesture recognizers.
+@interface TLPlayerSurface : UIView {
+    CGPoint origin;
+    CGFloat initialDistance, lastDistance;
+    BOOL multiple, moved;
+}
+@end
+
+@implementation TLPlayerSurface
+- (CGFloat)distance:(UIEvent *)event {
+    NSArray *touches = [[event touchesForView:self] allObjects];
+    if ([touches count] != 2) return 0;
+    CGPoint a = [[touches objectAtIndex:0] locationInView:self];
+    CGPoint b = [[touches objectAtIndex:1] locationInView:self];
+    return hypotf(a.x-b.x, a.y-b.y);
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    if ([[event touchesForView:self] count] > 1) {
+        multiple = YES;
+        initialDistance = lastDistance = [self distance:event];
+    } else {
+        multiple = moved = NO;
+        origin = [[touches anyObject] locationInView:self];
+    }
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (multiple) {
+        CGFloat distance = [self distance:event];
+        if (distance > 0) lastDistance = distance;
+        return;
+    }
+    CGPoint point = [[touches anyObject] locationInView:self];
+    if (hypotf(point.x-origin.x, point.y-origin.y) > 12) moved = YES;
+}
+
+- (void)singleTap {
+    [(TLPlayer *)self.superview toggleControls];
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    TLPlayer *player = (TLPlayer *)self.superview;
+    if (multiple) {
+        CGFloat distance = [self distance:event];
+        if (distance > 0) lastDistance = distance;
+        if (initialDistance > 0) [player pinchScale:lastDistance/initialDistance];
+        initialDistance = 0;
+        return;
+    }
+    if (moved) return;
+    UITouch *touch = [touches anyObject];
+    if (touch.tapCount == 2) {
+        [player skipSeconds:origin.x < self.bounds.size.width/2 ? -10 : 10];
+    } else if (touch.tapCount == 1) {
+        [self performSelector:@selector(singleTap) withObject:nil afterDelay:0.3];
+    }
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    initialDistance = 0;
+    moved = YES;
+}
+
+- (void)willMoveToSuperview:(UIView *)parent {
+    if (!parent) [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [super willMoveToSuperview:parent];
+}
 @end
 
 UIImage *TLPlaybackIcon(TLControlIcon icon) {
-    static UIImage *images[5];
+    static UIImage *images[TLReplayIcon+1];
     if (images[icon]) return images[icon];
     CGSize size = CGSizeMake(20, 20);
     if ([[UIScreen mainScreen] respondsToSelector:@selector(scale)]) UIGraphicsBeginImageContextWithOptions(size, NO, 0);
@@ -42,6 +117,15 @@ UIImage *TLPlaybackIcon(TLControlIcon icon) {
     } else if (icon == TLPauseIcon) {
         CGContextFillRect(context, CGRectMake(3, 2, 5, 16));
         CGContextFillRect(context, CGRectMake(12, 2, 5, 16));
+    } else if (icon == TLReplayIcon) {
+        CGContextSetRGBStrokeColor(context, 1, 1, 1, 1);
+        CGContextSetLineWidth(context, 2);
+        CGContextAddArc(context, 10, 10, 7, -M_PI_2, M_PI*0.8, 0);
+        CGContextStrokePath(context);
+        CGContextMoveToPoint(context, 10, 0);
+        CGContextAddLineToPoint(context, 10, 6);
+        CGContextAddLineToPoint(context, 5, 3);
+        CGContextFillPath(context);
     } else if (icon == TLCloseIcon) {
         CGContextSetRGBStrokeColor(context, 1, 1, 1, 1);
         CGContextSetLineWidth(context, 2.5);
@@ -125,10 +209,9 @@ BOOL TLBackgroundEnabled(void) {
 }
 
 - (void)buildControls {
-    tap = [UIButton buttonWithType:UIButtonTypeCustom];
-    tap.frame = self.bounds;
+    tap = [[[TLPlayerSurface alloc] initWithFrame:self.bounds] autorelease];
+    tap.multipleTouchEnabled = !listening && customFullscreen;
     tap.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [tap addTarget:self action:@selector(toggleControls) forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:tap];
     controls = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
     controls.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
@@ -237,6 +320,10 @@ BOOL TLBackgroundEnabled(void) {
     return YES;
 }
 
+- (void)audioBufferChanged:(TLListening *)source {
+    if (source == listening) [delegate playbackStateChanged];
+}
+
 - (void)audioReady:(TLListening *)source {
     if (source != listening) return;
     [self markReady];
@@ -295,7 +382,7 @@ BOOL TLBackgroundEnabled(void) {
         }
         [self setNeedsLayout];
         [self showControls];
-        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
+        if ([delegate allowFullscreen] && [[NSUserDefaults standardUserDefaults] boolForKey:@"StartFullscreen"]) [self toggleFullscreen];
     } else {
         [center addObserver:self selector:@selector(preloaded:) name:@"MPMoviePlayerContentPreloadDidFinishNotification" object:movie];
     }
@@ -337,7 +424,9 @@ static NSError *playbackError(NSNotification *note) {
     if (!movie || note.object != movie) return;
     MPMovieLoadState state = movie.loadState;
     TLLog(@"player load state=%lu", (unsigned long)state);
-    if (state & (MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK)) [self markReady];
+    buffering = (state & MPMovieLoadStateStalled) != 0;
+    if (!buffering && (state & (MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK))) [self markReady];
+    [delegate playbackStateChanged];
 }
 
 - (void)finished:(NSNotification *)note {
@@ -392,9 +481,11 @@ static NSError *playbackError(NSNotification *note) {
     }
     BOOL playing = listening ? wantsPlayback : movie.playbackState == MPMoviePlaybackStatePlaying;
     if (playing && !listening) {
+        buffering = NO;
         wantsPlayback = YES;
         [self markReady];
     } else if (movie.playbackState == MPMoviePlaybackStatePaused && note) wantsPlayback = NO;
+    else if (movie && movie.playbackState == MPMoviePlaybackStateInterrupted) buffering = YES;
     [self updateIdleTimer];
     [delegate playbackStateChanged];
     [playButton setImage:TLPlaybackIcon(playing ? TLPauseIcon : TLPlayIcon) forState:UIControlStateNormal];
@@ -459,14 +550,25 @@ static NSError *playbackError(NSNotification *note) {
     if (![cache reusable]) [self discardCache];
     listening = [[TLListening alloc] initWithStream:stream position:seconds cache:cache delegate:self];
     [listening startPaused:!wantsPlayback];
+    [delegate playbackStateChanged];
 }
 
 - (void)skip:(UIButton *)button {
+    [self skipSeconds:(int)button.tag];
+}
+
+- (void)skipSeconds:(int)seconds {
+    if ([self usingSystemFullscreen] || suspended || seeking) return;
     double position = TLSeekTime(listening ? listening.position : movie.currentPlaybackTime,
-                                 listening ? listening.duration : movie.duration, button.tag);
+                                 listening ? listening.duration : movie.duration, seconds);
     if (position >= 0) [self seek:position];
     [self update];
     [self showControls];
+}
+
+- (void)pinchScale:(CGFloat)scale {
+    if (!movie || !customFullscreen || suspended || seeking) return;
+    if ((!fullscreen && scale >= 1.18) || (fullscreen && scale <= 0.85)) [self toggleFullscreen];
 }
 
 - (void)beginSeek {
@@ -493,6 +595,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)toggleControls {
+    if ([self usingSystemFullscreen] || suspended) return;
     if (controls.hidden) [self showControls];
     else [self hideControls];
 }
@@ -515,6 +618,7 @@ static NSError *playbackError(NSNotification *note) {
     if (!movie || note.object != movie) return;
     fullscreen = NO;
     movie.controlStyle = MPMovieControlStyleNone;
+    [delegate setCustomFullscreenActive:NO];
     tap.hidden = NO;
     stats.hidden = NO;
     [self showControls];
@@ -522,6 +626,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)toggleFullscreen {
+    if (!movie || (!fullscreen && ![delegate allowFullscreen])) return;
     if (!fullscreen && !customFullscreen) {
         [self enteredFullscreen:nil];
         [movie setFullscreen:YES animated:YES];
@@ -530,6 +635,7 @@ static NSError *playbackError(NSNotification *note) {
     if (!fullscreen) {
         home = self.superview;
         smallFrame = self.frame;
+        [delegate setCustomFullscreenActive:YES];
         UIView *root = [delegate playerHost];
         self.frame = root.bounds;
         [root addSubview:self];
@@ -539,6 +645,7 @@ static NSError *playbackError(NSNotification *note) {
         self.frame = smallFrame;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         home = nil;
+        [delegate setCustomFullscreenActive:NO];
     }
     fullscreen = !fullscreen;
     [expand setImage:TLPlaybackIcon(fullscreen ? TLCollapseIcon : TLExpandIcon) forState:UIControlStateNormal];
@@ -574,6 +681,12 @@ static NSError *playbackError(NSNotification *note) {
 
 - (BOOL)statsVisible {
     return stats != nil;
+}
+
+- (BOOL)buffering {
+    if (!wantsPlayback) return NO;
+    if (listening) return [listening buffering];
+    return movie && (!ready || buffering);
 }
 
 - (BOOL)playing {
@@ -612,6 +725,7 @@ static NSError *playbackError(NSNotification *note) {
     }
     if (!movie || !inlinePlayer || suspended) return;
     suspended = YES;
+    if (home) [self collapse];
     [timer invalidate];
     timer = nil;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
@@ -676,7 +790,7 @@ static NSError *playbackError(NSNotification *note) {
         [audioMovie release];
         audioMovie = nil;
         movie.initialPlaybackTime = stream.videoList.ended && isfinite(position) && position > 0 ? position : -1;
-        if (wasFullscreen && !fullscreen && resume) [self toggleFullscreen];
+        if (wasFullscreen && !fullscreen && resume && [delegate allowFullscreen]) [self toggleFullscreen];
     } else if (isfinite(position) && position >= 0 && movie.playbackState == MPMoviePlaybackStateStopped) {
         movie.initialPlaybackTime = position;
     }
@@ -698,16 +812,18 @@ static NSError *playbackError(NSNotification *note) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [timer invalidate];
     timer = nil;
+    BOOL native = [self usingSystemFullscreen];
     [self collapse];
     fullscreen = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [audioMovie stop];
     [audioMovie release];
     audioMovie = nil;
-    suspended = resumeInBackground = wasFullscreen = wantsPlayback = NO;
+    suspended = resumeInBackground = wasFullscreen = wantsPlayback = buffering = NO;
     [movie stop];
     [movie release];
     movie = nil;
+    if (native) [delegate setCustomFullscreenActive:NO];
     [listening stop];
     [self updateIdleTimer];
     if (audioActive) {

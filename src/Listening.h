@@ -19,6 +19,7 @@
 @end
 @protocol TLListeningDelegate <NSObject>
 - (void)audioReady:(TLListening *)source;
+- (void)audioBufferChanged:(TLListening *)source;
 - (void)audioEnded:(TLListening *)source;
 @end
 
@@ -46,5 +47,6 @@
 - (void)startPaused:(BOOL)pause;
 - (void)setPaused:(BOOL)pause;
 - (double)position;
+- (BOOL)buffering;
 - (void)stop;
 @end

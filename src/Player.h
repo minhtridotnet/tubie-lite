@@ -3,7 +3,7 @@
 #import "Proxy.h"
 #import "Listening.h"
 
-typedef enum { TLPlayIcon, TLPauseIcon, TLExpandIcon, TLCollapseIcon, TLCloseIcon } TLControlIcon;
+typedef enum { TLPlayIcon, TLPauseIcon, TLExpandIcon, TLCollapseIcon, TLCloseIcon, TLReplayIcon } TLControlIcon;
 UIImage *TLPlaybackIcon(TLControlIcon icon);
 BOOL TLBackgroundSupported(void);
 BOOL TLBackgroundEnabled(void);
@@ -12,6 +12,8 @@ BOOL TLBackgroundEnabled(void);
 - (void)playbackReady;
 - (void)playbackStateChanged;
 - (UIView *)playerHost;
+- (BOOL)allowFullscreen;
+- (void)setCustomFullscreenActive:(BOOL)active;
 - (void)playbackEnded:(TLPlaybackOutcome)outcome;
 @end
 
@@ -28,13 +30,13 @@ BOOL TLBackgroundEnabled(void);
     NSString *videoID, *lastStats, *lastError;
     id<TLPlayerDelegate> delegate;
     UIView *controls, *home;
-    UIButton *tap;
+    UIView *tap;
     UIButton *playButton, *expand, *back, *forward;
     UISlider *slider;
     UILabel *timeLabel, *stats;
     NSTimer *timer;
     CGRect smallFrame;
-    BOOL inlinePlayer, seeking, fullscreen, ready, audioActive;
+    BOOL inlinePlayer, seeking, fullscreen, ready, audioActive, buffering;
     NSTimeInterval started;
 }
 - (BOOL)start:(TLStream *)source video:(NSString *)video position:(double)seconds paused:(BOOL)paused delegate:(id<TLPlayerDelegate>)target;
@@ -49,6 +51,7 @@ BOOL TLBackgroundEnabled(void);
 - (void)showStats;
 - (BOOL)statsVisible;
 - (BOOL)playing;
+- (BOOL)buffering;
 - (void)togglePlay;
 - (void)willResignActive;
 - (void)enterBackground;

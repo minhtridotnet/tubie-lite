@@ -265,6 +265,13 @@ static int parseFrame(void *context, const void *bytes, int length) {
     [gate unlock];
 }
 
+- (BOOL)buffering {
+    [gate lock];
+    BOOL waiting = !stopped && !paused && (!started || freeCount == 3);
+    [gate unlock];
+    return waiting;
+}
+
 - (double)position {
     [gate lock];
     AudioTimeStamp stamp = {0};
@@ -303,8 +310,14 @@ static int parseFrame(void *context, const void *bytes, int length) {
 - (void)recycle:(AudioQueueBufferRef)buffer {
     [gate lock];
     if (freeCount < 3) freeBuffers[freeCount++] = buffer;
+    if (freeCount == 3 && !stopped && !paused)
+        [self performSelectorOnMainThread:@selector(bufferChanged:) withObject:nil waitUntilDone:NO];
     [gate broadcast];
     [gate unlock];
+}
+
+- (void)bufferChanged:(id)unused {
+    [delegate audioBufferChanged:self];
 }
 
 - (void)ready:(id)unused {
@@ -313,9 +326,12 @@ static int parseFrame(void *context, const void *bytes, int length) {
 
 - (void)enqueue {
     if (!filling || error || stopped) return;
+    BOOL resuming = started && freeCount == 2;
     error = AudioQueueEnqueueBuffer(queue, filling, packetCount, packets);
     filling = NULL;
     packetCount = 0;
+    if (!error && resuming)
+        [self performSelectorOnMainThread:@selector(bufferChanged:) withObject:nil waitUntilDone:NO];
     if (!error && !started) {
         started = YES;
         if (!paused) error = AudioQueueStart(queue, NULL);
