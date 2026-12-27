@@ -3,6 +3,7 @@ import pathlib
 import plistlib
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 folder = pathlib.Path("Resources")
@@ -19,7 +20,7 @@ def render(name, svg):
 
 
 def tile(size, radius):
-    # Keep the original 160-unit artwork, including the LITE badge, under a rounded mask.
+    # The launch screens embed the artwork directly in their SVG.
     return f"""<g transform="scale({size / 1024})">
         <clipPath id="corners">
             <rect width="1024" height="1024" rx="{1024 * radius}"/>
@@ -53,8 +54,29 @@ icons = {"Icon": 57, "Icon@2x": 114, "Icon-60@2x": 120, "Icon-60@3x": 180,
          "Icon-72": 72, "Icon-72@2x": 144, "Icon-76": 76, "Icon-76@2x": 152}
 
 def render_icons():
+    from PIL import Image, ImageDraw
+
+    # Match tubie-ios: resize the full-bleed artwork and its alpha mask separately.
+    lanczos = getattr(Image, "Resampling", Image).LANCZOS
+    with tempfile.TemporaryDirectory() as directory:
+        master = pathlib.Path(directory) / "master.png"
+        subprocess.run(["rsvg-convert", "-w", "1024", "-h", "1024", "-o", master,
+                        artwork / "icon.svg"], check=True)
+        with Image.open(master) as source:
+            ground = Image.new("RGBA", source.size, "white")
+            base = Image.alpha_composite(ground, source.convert("RGBA")).convert("RGB")
+
     for name, size in icons.items():
-        render(name, f'<svg xmlns="{SVG}" width="{size}" height="{size}">{tile(size, 0.1757)}</svg>')
+        image = base.resize((size, size), lanczos).convert("RGBA")
+        big = size * 4
+        mask = Image.new("L", (big, big), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, big - 1, big - 1),
+                                               radius=int(big * 0.1757), fill=255)
+        image.putalpha(mask.resize((size, size), lanczos))
+        image.save(folder / (name + ".png"))
+
+
+def render_tabs():
     subprocess.run(["rsvg-convert", "-o", folder / "Placeholder.png", artwork / "placeholder.svg"], check=True)
     for tab in sorted((artwork / "tabs").glob("*.svg")):
         for suffix, size in (("", "30"), ("@2x", "60")):
@@ -63,6 +85,7 @@ def render_icons():
 
 
 render_icons()
+render_tabs()
 if "--icons-only" in sys.argv:
     sys.exit(0)
 

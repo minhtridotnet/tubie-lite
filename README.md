@@ -11,7 +11,7 @@ Set these repository secrets before running the **Tubie Lite** workflow.
 
 The workflow runs on pushes to `main` and through manual dispatch. The macOS job runs the JSON and media fixtures. A separate Linux job generates silent AAC and H.264 test streams, checks the C muxer and inspects the output with FFprobe and FFmpeg. Both jobs run independently of the app build. The Linux job fetches Theos, the LLVM toolchain, Mbed TLS and the CA bundle, then builds and signs both ARM slices. It checks the resulting packages and uploads `TubieLite-0.1.0.deb` and `TubieLite-0.1.0.ipa`. Install on a device that accepts ad-hoc signatures. The deb uses the rootful `/Applications` layout.
 
-With a configured Theos toolchain and the SDK in `$THEOS/sdks`, run `bash tools/dependencies.sh` followed by `make artifacts` and `python3 tools/verify.py` on Linux. The PNGs and plist are committed. To regenerate them, install `rsvg-convert` (Debian package `librsvg2-bin`) and run `python3 tools/assets.py`. Use `--icons-only` for the app and tab icons. Run `python3 tools/check.py` for the standalone source and resource checks.
+With a configured Theos toolchain and the SDK in `$THEOS/sdks`, run `bash tools/dependencies.sh` followed by `make artifacts` and `python3 tools/verify.py` on Linux. The PNGs and plist are committed. To regenerate them, install `rsvg-convert` and Pillow (Debian packages `librsvg2-bin` and `python3-pil`) and run `python3 tools/assets.py`. Use `--icons-only` for the app and tab icons. Run `python3 tools/check.py` for the standalone source and resource checks.
 
 ## Diagnostic logs
 
