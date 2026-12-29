@@ -131,6 +131,11 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     return [self start:kind input:value candidates:nil continuation:nil excluding:nil delegate:target live:NO];
 }
 
++ (TLJob *)home:(TLHomeMix *)mix delegate:(id<TLJobDelegate>)target {
+    return [self start:TLFeed input:@"FEwhat_to_watch" candidates:[NSArray arrayWithObject:mix]
+          continuation:nil excluding:nil delegate:target live:NO];
+}
+
 + (TLJob *)audio:(NSString *)value live:(BOOL)live fallback:(TLStream *)fallback hlsOnly:(BOOL)hlsOnly delegate:(id<TLJobDelegate>)target {
     return [self start:hlsOnly ? TLAudioHLS : TLAudio input:value candidates:fallback ? [NSArray arrayWithObject:fallback] : nil
           continuation:nil excluding:nil delegate:target live:live];
@@ -249,7 +254,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 
 - (TLVideoFilter)videoFilter {
     if (action == TLShorts) return TLShortsOnly;
-    if ((action == TLSearch && !showShorts) || (action == TLFeed && [input isEqualToString:@"FEwhat_to_watch"]))
+    if ((action == TLSearch && !showShorts) || (action == TLFeed && [TLTopicIDs() containsObject:input]))
         return TLHomeVideos;
     return TLAllVideos;
 }
@@ -316,6 +321,45 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     return nil;
 }
 
+- (TLVideoPage *)browse:(NSString *)topic token:(NSString *)token {
+    NSString *field = [token length] ? @"continuation" : @"browseId";
+    NSString *params = [NSString stringWithFormat:@"\"%@\":%@", field, quote([token length] ? token : topic)];
+    TLJSON *json = call(@"browse", params, Web, NULL);
+    if (!json) return nil;
+    int root = [token length] ? TLContinuationRoot(json) : [json field:@"contents" in:1];
+    TLVideoPage *batch = TLReadVideoPage(json, root, [self videoFilter], nil);
+    TLLog(@"browse source=%@ results=%lu", topic, (unsigned long)[[batch items] count]);
+    return batch;
+}
+
+- (void)deliverPreview:(NSArray *)videos {
+    if (![self cancelled] && [delegate respondsToSelector:@selector(job:preview:)])
+        [delegate job:self preview:videos];
+}
+
+- (TLVideoPage *)loadHome {
+    TLHomeMix *mix = [[[candidates lastObject] copy] autorelease];
+    BOOL received = NO;
+    for (NSString *topic in TLTopicIDs()) {
+        if ([self cancelled]) return nil;
+        NSString *token = [mix tokenForTopic:topic];
+        if (!token) continue;
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        TLVideoPage *batch = [self browse:topic token:token];
+        if (batch) received = YES;
+        [mix addPage:batch topic:topic];
+        if ([[batch items] count]) {
+            TLHomeMix *preview = [mix copy];
+            NSArray *videos = [[preview nextPage] items];
+            [self performSelectorOnMainThread:@selector(deliverPreview:) withObject:videos waitUntilDone:YES];
+            [preview release];
+        }
+        [pool drain];
+    }
+    TLVideoPage *page = [mix nextPage];
+    return received || [[page items] count] ? page : nil;
+}
+
 - (id)load {
     if (action == TLRepair || action == TLTestRepair) return [self repair];
     if (action == TLVerifyMusic) return [self verifyMusic];
@@ -350,27 +394,8 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         return batch;
     }
     if (action == TLFeed) {
-        NSArray *ids = [NSArray arrayWithObject:input];
-        BOOL home = [input isEqualToString:@"FEwhat_to_watch"];
-        if (home)
-            ids = [NSArray arrayWithObjects:@"UCYfdidRxbB8Qhf0Nx7ioOYw", @"UC-9-kyTW8ZkZNDHQJ6FgpwQ", nil];
-        else if ([input isEqualToString:@"FEtrending"])
-            ids = [NSArray arrayWithObjects:input, @"UC4R8DWoMoI7CAwX8_LjQHig", nil];
-        BOOL received = NO;
-        for (NSString *browse in ids) {
-            if ([self cancelled]) break;
-            NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
-            TLLog(@"browse source=%@", browse);
-            TLJSON *j = call(@"browse", [@"\"browseId\":" stringByAppendingString:quote(browse)], Web, NULL);
-            if (j) received = YES;
-            NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
-            TLVideoPage *batch = [TLReadVideoPage(j, [j field:@"contents" in:1], home ? TLHomeVideos : TLAllVideos, nil) retain];
-            TLLog(@"browse results=%lu extract=%ldms", (unsigned long)[[batch items] count], TLMillisSince(start));
-            [page drain];
-            if ([[batch items] count] || [batch hasNext]) return [batch autorelease];
-            [batch release];
-        }
-        return received ? TLReadVideoPage(nil, 0, TLAllVideos, nil) : nil;
+        if ([input isEqualToString:@"FEwhat_to_watch"]) return [self loadHome];
+        return [self browse:input token:nil];
     }
     if (action == TLComments) {
         TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, NULL);

@@ -237,6 +237,11 @@ static int parseFrame(void *context, const void *bytes, int length) {
     [super dealloc];
 }
 
+- (void)prime {
+    priming = YES;
+    [self startPaused:YES];
+}
+
 - (void)startPaused:(BOOL)pause {
     paused = pause;
     [NSThread detachNewThreadSelector:@selector(run:) toTarget:self withObject:nil];
@@ -256,9 +261,16 @@ static int parseFrame(void *context, const void *bytes, int length) {
 - (void)setPaused:(BOOL)pause {
     [gate lock];
     paused = pause;
+    priming = NO;
     if (queue && started) {
         if (paused) AudioQueuePause(queue);
-        else AudioQueueStart(queue, NULL);
+        else {
+            OSStatus status = AudioQueueStart(queue, NULL);
+            if (status) {
+                error = status;
+                TLImportantLog(@"audio queue resume failed code=%ld", (long)status);
+            }
+        }
     }
     [gate broadcast];
     [gate unlock];
@@ -333,6 +345,7 @@ static int parseFrame(void *context, const void *bytes, int length) {
         [self performSelectorOnMainThread:@selector(bufferChanged:) withObject:nil waitUntilDone:NO];
     if (!error && !started) {
         started = YES;
+        priming = NO;
         if (!paused) error = AudioQueueStart(queue, NULL);
         if (!error) [self performSelectorOnMainThread:@selector(ready:) withObject:nil waitUntilDone:NO];
     }
@@ -355,7 +368,7 @@ static int parseFrame(void *context, const void *bytes, int length) {
             continue;
         }
         if (filling && (packetCount == 32 || filling->mAudioDataByteSize + size > 16384)) [self enqueue];
-        while (!stopped && !error && !filling && (!freeCount || paused)) [gate wait];
+        while (!stopped && !error && !filling && (!freeCount || (paused && !priming))) [gate wait];
         if (stopped || error) break;
         if (!filling) {
             filling = freeBuffers[--freeCount];
@@ -406,7 +419,7 @@ static int parseFrame(void *context, const void *bytes, int length) {
     BOOL useCache = cache != nil;
     while (!error) {
         [gate lock];
-        while (paused && !stopped) [gate wait];
+        while (paused && !priming && !stopped) [gate wait];
         BOOL done = stopped;
         [gate unlock];
         if (done) break;

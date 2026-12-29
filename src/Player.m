@@ -34,6 +34,10 @@ enum {
 - (void)restoreMovie:(double)seconds paused:(BOOL)paused;
 - (void)checkRotation;
 - (void)cancelRotationCheck;
+- (void)minimize;
+- (void)finishAudioHandoff;
+- (void)finishVideoHandoff;
+- (void)releaseListening;
 - (void)hideJump;
 - (void)pinchScale:(CGFloat)scale;
 @end
@@ -119,8 +123,14 @@ enum {
         if (!moved) [player togglePlay];
         return;
     }
-    if (moved) return;
     UITouch *touch = [touches anyObject];
+    CGPoint end = [touch locationInView:self];
+    CGFloat dy = end.y-origin.y;
+    if (dy > 36 && dy > fabsf(end.x-origin.x)*1.5) {
+        [player minimize];
+        return;
+    }
+    if (moved) return;
     int direction = origin.x < self.bounds.size.width/2 ? -1 : 1;
     if (touch.tapCount == 2 || [player stackingJump:direction]) {
         int interval = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"SkipInterval"];
@@ -291,7 +301,7 @@ static id nowPlayingCenter(void) {
     playButton.frame = CGRectMake(0, 0, 44, 44);
     CGFloat labelWidth = 80;
     jumpLabel.center = CGPointMake(width/2, height/2);
-    CGFloat extra = listening ? 0 : 40;
+    CGFloat extra = movie ? 40 : 0;
     slider.frame = CGRectMake(44, 0, MAX(0, width-48-extra-labelWidth), 44);
     timeLabel.frame = CGRectMake(width-extra-labelWidth, 0, labelWidth, 44);
     expand.frame = CGRectMake(width-40, 0, 40, 44);
@@ -365,8 +375,8 @@ static id nowPlayingCenter(void) {
 }
 
 - (double)playbackPosition {
-    if (listening) return listening.position;
-    if (movie && suspended) return position;
+    if (listening && !warmingAudio) return listening.position;
+    if (movie && suspended && !warmingAudio) return position;
     if (movie && pendingPosition >= 0) return pendingPosition;
     double time = movie.currentPlaybackTime;
     return isfinite(time) && time > 0 ? time : 0;
@@ -431,15 +441,18 @@ static id nowPlayingCenter(void) {
 }
 
 - (void)audioBufferChanged:(TLListening *)source {
-    if (source == listening && !suspended) [delegate playbackStateChanged];
+    if (source == listening && !suspended && !movie) [delegate playbackStateChanged];
 }
 
 - (void)audioReady:(TLListening *)source {
     if (source != listening) return;
-    if (suspended) {
-        if (movie) TLImportantLog(@"background audio ready position=%.2f", source.position);
+    if (movie) {
+        audioPrimed = YES;
+        TLImportantLog(@"background audio ready position=%.2f", source.position);
+        if (suspended && warmingAudio) [self finishAudioHandoff];
         return;
     }
+    if (suspended) return;
     [self markReady];
     [self stateChanged:nil];
 }
@@ -454,11 +467,28 @@ static id nowPlayingCenter(void) {
         lastError = [[NSString alloc] initWithFormat:@"Audio %ld", (long)status];
     }
     TLImportantLog(@"audio only ended code=%ld", (long)status);
-    if (status && suspended && movie) {
+    if (status == TLStorageFailed && cache && warmingAudio) {
+        [self discardCache];
+        [self releaseListening];
+        listening = [[TLListening alloc] initWithStream:stream position:position cache:nil delegate:self];
+        warmingAudio = YES;
+        [listening prime];
+        return;
+    }
+    if (status && movie && (warmingAudio || preparingVideo)) {
+        if (!warmingAudio) position = source.position;
+        TLImportantLog(@"handoff audio failed code=%ld", (long)status);
+        [self releaseListening];
+        if (preparingVideo) [self finishVideoHandoff];
+        else if (suspended && movie.playbackState != MPMoviePlaybackStatePlaying) {
+            wantsPlayback = NO;
+            [self publishPlayback];
+        }
+        return;
+    }
+    if (status && suspended && movie && !(status == TLStorageFailed && cache)) {
         position = source.position;
-        [listening stop];
-        [listening release];
-        listening = nil;
+        [self releaseListening];
         wantsPlayback = NO;
         TLImportantLog(@"background audio failed code=%ld paused=%.2f", (long)status, position);
         [self publishPlayback];
@@ -466,7 +496,7 @@ static id nowPlayingCenter(void) {
     }
     if (status == TLStorageFailed && cache) {
         [self discardCache];
-        [self seek:lastPosition];
+        [self seek:suspended && movie ? source.position : lastPosition];
         return;
     }
     if (!status && suspended && wantsPlayback && TLBackgroundEnabled() && [delegate loopEnabled]) {
@@ -499,7 +529,7 @@ static id nowPlayingCenter(void) {
     inlinePlayer = [movie respondsToSelector:@selector(view)];
     TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
     if (inlinePlayer) {
-        wantsPlayback = !paused;
+        if (!preparingVideo) wantsPlayback = !paused;
         if (seconds > 0 && ![stream.duration isEqualToString:@"Live"]) {
             pendingPosition = lastPosition = seconds;
             movie.initialPlaybackTime = seconds;
@@ -545,7 +575,12 @@ static NSError *playbackError(NSNotification *note) {
     ready = YES;
     TLImportantLog(@"player ready elapsed=%ldms", TLMillisSince(started));
     [delegate playbackReady];
-    if (movie && pendingPosition >= 0) {
+    if (movie && !cache && TLBackgroundEnabled() && stream.audioList && stream.audioFormat)
+        cache = [[TLAudioCache alloc] initWithStream:stream position:[self playbackPosition]];
+    if (preparingVideo) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishVideoHandoff) object:nil];
+        [self performSelector:@selector(finishVideoHandoff) withObject:nil afterDelay:0.15];
+    } else if (movie && pendingPosition >= 0) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkPosition) object:nil];
         [self performSelector:@selector(checkPosition) withObject:nil afterDelay:0.25];
     }
@@ -573,7 +608,7 @@ static NSError *playbackError(NSNotification *note) {
     TLLog(@"player load state=%lu", (unsigned long)state);
     buffering = (state & MPMovieLoadStateStalled) != 0;
     if (!buffering && (state & (MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK))) {
-        if (ready && pendingPosition >= 0) {
+        if (ready && pendingPosition >= 0 && !preparingVideo) {
             [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkPosition) object:nil];
             [self performSelector:@selector(checkPosition) withObject:nil afterDelay:0.25];
         }
@@ -595,7 +630,7 @@ static NSError *playbackError(NSNotification *note) {
     BOOL explicitError = failure || rawError != nil;
     if (checkingRotation && !explicitError && ![proxy failed] &&
         (!reason || [reason integerValue] == MPMovieFinishReasonUserExited)) {
-        TLImportantLog(@"rotation deferred unexpected finish reason=%@", reason ?: @"missing");
+        TLImportantLog(@"deferred unexpected finish reason=%@", reason ?: @"missing");
         return;
     }
     TLPlaybackOutcome outcome = TLFinishOutcome(reason ? [reason intValue] : -1, explicitError,
@@ -643,20 +678,21 @@ static NSError *playbackError(NSNotification *note) {
     }
     if ((!movie && !listening) || suspended || (note && note.object != movie)) return;
     TLLog(@"player state=%ld", movie ? (long)movie.playbackState : (long)wantsPlayback);
-    if (restoringPause && movie.playbackState == MPMoviePlaybackStatePlaying) {
+    if ((preparingVideo || restoringPause) && movie.playbackState == MPMoviePlaybackStatePlaying) {
         [movie pause];
         return;
     }
-    if (movie && !checkingRotation && ready && wantsPlayback && pendingPosition < 0 && movie.playbackState == MPMoviePlaybackStateStopped) {
+    if (preparingVideo) return;
+    if (movie && !checkingRotation && !warmingAudio && ready && wantsPlayback && pendingPosition < 0 && movie.playbackState == MPMoviePlaybackStateStopped) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkStopped:) object:movie];
         [self performSelector:@selector(checkStopped:) withObject:movie afterDelay:0.5];
     }
-    BOOL playing = listening ? wantsPlayback : movie.playbackState == MPMoviePlaybackStatePlaying;
-    if (playing && !listening) {
+    BOOL playing = !movie ? wantsPlayback : movie.playbackState == MPMoviePlaybackStatePlaying;
+    if (playing && movie) {
         buffering = NO;
         wantsPlayback = YES;
         [self markReady];
-    } else if (movie && movie.playbackState == MPMoviePlaybackStatePaused && note && !checkingRotation) wantsPlayback = NO;
+    } else if (movie && movie.playbackState == MPMoviePlaybackStatePaused && note && !checkingRotation && !away && !warmingAudio) wantsPlayback = NO;
     else if (movie && movie.playbackState == MPMoviePlaybackStateInterrupted) buffering = YES;
     [self updateIdleTimer];
     [delegate playbackStateChanged];
@@ -670,7 +706,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)checkStopped:(MPMoviePlayerController *)source {
-    if (!movie || source != movie || suspended || checkingRotation || !wantsPlayback || movie.playbackState != MPMoviePlaybackStateStopped) return;
+    if (!movie || source != movie || suspended || checkingRotation || warmingAudio || !wantsPlayback || movie.playbackState != MPMoviePlaybackStateStopped) return;
     TLImportantLog(@"player stopped without finish notification position=%.2f", lastPosition);
     [self finished:[NSNotification notificationWithName:MPMoviePlayerPlaybackDidFinishNotification object:source]];
 }
@@ -712,8 +748,22 @@ static NSError *playbackError(NSNotification *note) {
     suppressControls = NO;
     [self cancelRotationCheck];
     restoringPause = NO;
+    if (preparingVideo) {
+        wantsPlayback = !wantsPlayback;
+        [listening setPaused:!wantsPlayback];
+        [delegate playbackStateChanged];
+        return;
+    }
+    if (warmingAudio && !suspended) [self releaseListening];
     if (suspended) {
         if (!TLBackgroundEnabled() || !listening) return;
+        if (warmingAudio) {
+            wantsPlayback = !wantsPlayback;
+            if (!wantsPlayback) [movie pause];
+            else [movie play];
+            [self publishPlayback];
+            return;
+        }
         wantsPlayback = !wantsPlayback;
         [listening setPaused:!wantsPlayback];
         [self publishPlayback];
@@ -731,6 +781,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)seek:(double)seconds {
+    if (warmingAudio && !suspended) [self releaseListening];
     if (!listening) {
         pendingPosition = lastPosition = seconds;
         recheckedPosition = NO;
@@ -749,7 +800,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)checkPosition {
-    if (!movie || suspended || pendingPosition < 0 || !ready) return;
+    if (!movie || suspended || preparingVideo || pendingPosition < 0 || !ready) return;
     if (buffering || (movie.loadState & MPMovieLoadStateStalled)) return;
     double actual = movie.currentPlaybackTime;
     if (!recheckedPosition && (!isfinite(actual) || fabs(actual-pendingPosition) > 1.0)) {
@@ -799,6 +850,10 @@ static NSError *playbackError(NSNotification *note) {
     jumpLabel.text = [NSString stringWithFormat:@"%+.0f", target-jumpOrigin];
     jumpLabel.alpha = 1;
     [self performSelector:@selector(hideJump) withObject:nil afterDelay:0.5];
+}
+
+- (void)minimize {
+    if (!fullscreen && !suspended && !seeking) [delegate minimizePlayback];
 }
 
 - (void)pinchScale:(CGFloat)scale {
@@ -968,7 +1023,7 @@ static NSError *playbackError(NSNotification *note) {
 
 - (BOOL)buffering {
     if (!wantsPlayback) return NO;
-    if (listening) return [listening buffering];
+    if (listening && !warmingAudio) return [listening buffering];
     return movie && (!ready || buffering);
 }
 
@@ -1024,12 +1079,40 @@ static NSError *playbackError(NSNotification *note) {
 
 - (void)cancelRotationCheck {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkRotation) object:nil];
-    checkingRotation = NO;
+    checkingRotation = returning = NO;
+}
+
+- (void)leaveInline {
+    if (!movie || !inlinePlayer || suspended) return;
+    [self cancelRotationCheck];
+    away = YES;
+    lastPosition = [self savedPosition];
+    TLImportantLog(@"miniplayer video position=%.2f playing=%d", lastPosition, wantsPlayback);
+}
+
+- (void)returnToInline {
+    if (!away || !movie || suspended) return;
+    away = NO;
+    movie.view.frame = self.bounds;
+    [movie.view setNeedsLayout];
+    [self setNeedsLayout];
+    if (preparingVideo || !ready || !wantsPlayback) {
+        [self update];
+        return;
+    }
+    rotationPosition = [self savedPosition];
+    checkingRotation = returning = YES;
+    TLImportantLog(@"miniplayer return state=%ld position=%.2f", (long)movie.playbackState, rotationPosition);
+    if (pendingPosition < 0 && rotationPosition > 0 && !buffering && ![stream.duration isEqualToString:@"Live"]) {
+        // Re-prime the decoder after its view was outside the window.
+        [self seek:rotationPosition];
+    }
+    [self performSelector:@selector(checkRotation) withObject:nil afterDelay:1.2];
 }
 
 - (void)willRotate {
     [self cancelRotationCheck];
-    if (!movie || !inlinePlayer || suspended || !ready || !wantsPlayback || [self usingSystemFullscreen]) return;
+    if (!movie || !inlinePlayer || suspended || preparingVideo || !ready || !wantsPlayback || [self usingSystemFullscreen]) return;
     checkingRotation = YES;
     rotationPosition = [self savedPosition];
     TLImportantLog(@"rotation begin state=%ld position=%.2f", (long)movie.playbackState, rotationPosition);
@@ -1061,7 +1144,8 @@ static NSError *playbackError(NSNotification *note) {
     BOOL stalled = buffering || (movie.loadState & MPMovieLoadStateStalled) ||
                    state == MPMoviePlaybackStateInterrupted || pendingPosition >= 0;
     BOOL frozen = !isfinite(current) || current <= rotationPosition + 0.05;
-    TLImportantLog(@"rotation settled state=%ld position=%.2f detached=%d stalled=%d", (long)state, current, detached, stalled);
+    NSString *reason = returning ? @"miniplayer" : @"rotation";
+    TLImportantLog(@"%@ settled state=%ld position=%.2f detached=%d stalled=%d", reason, (long)state, current, detached, stalled);
     [self cancelRotationCheck];
     if (!detached && (stalled || (state == MPMoviePlaybackStatePlaying && !frozen))) {
         [self stateChanged:nil];
@@ -1074,33 +1158,59 @@ static NSError *playbackError(NSNotification *note) {
         [self checkStopped:movie];
         return;
     }
-    TLImportantLog(@"rotation recovery position=%.2f", saved);
+    TLImportantLog(@"%@ recovery position=%.2f", reason, saved);
     [self restoreMovie:saved paused:NO];
 }
 
+- (void)releaseListening {
+    [listening stop];
+    [listening release];
+    listening = nil;
+    warmingAudio = audioPrimed = NO;
+}
+
 - (void)willResignActive {
-    if (listening) {
+    if (suspended) return;
+    if (!movie && listening) {
         if (!TLBackgroundEnabled() && wantsPlayback) [self togglePlay];
         return;
     }
-    if (!movie || !inlinePlayer || suspended) return;
+    if (!movie || !inlinePlayer) return;
     [self cancelRotationCheck];
-    resumeInBackground = wantsPlayback && ready && TLBackgroundEnabled();
+    if (warmingAudio) [self releaseListening];
+    if (preparingVideo) [self finishVideoHandoff];
+    if (!movie) return;
+    resumeInBackground = wantsPlayback && TLBackgroundEnabled();
     position = [self savedPosition];
     wasFullscreen = fullscreen;
+    if (!resumeInBackground || !stream.audioList || !stream.audioFormat || !audioActive) return;
+    double start = stream.audioList.ended ? position : 0;
+    if (![cache reusable]) [self discardCache];
+    listening = [[TLListening alloc] initWithStream:stream position:start cache:cache delegate:self];
+    warmingAudio = YES;
+    [listening prime];
+    TLImportantLog(@"background audio preparing position=%.2f", start);
+}
+
+- (void)finishAudioHandoff {
+    if (!movie || !listening || !warmingAudio || !suspended) return;
+    double current = [self savedPosition];
+    if (current > position) position = current;
+    [movie stop];
+    OSStatus active = AudioSessionSetActive(TRUE);
+    if (active) TLImportantLog(@"background audio session activation=%ld", (long)active);
+    warmingAudio = NO;
+    if (stream.audioList.ended && position-listening.position > 0.35 && [cache reusable]) {
+        [self seek:position];
+    } else {
+        [listening setPaused:!wantsPlayback];
+    }
+    TLImportantLog(@"background audio handoff position=%.2f", position);
+    [self publishPlayback];
 }
 
 - (void)enterBackground {
-    if (listening) {
-        if (!TLBackgroundEnabled() && wantsPlayback) [self togglePlay];
-        suspended = YES;
-        [self publishPlayback];
-        [self updateIdleTimer];
-        [timer invalidate];
-        timer = nil;
-        return;
-    }
-    if (!movie || !inlinePlayer || suspended) return;
+    if (suspended || (!listening && (!movie || !inlinePlayer))) return;
     suspended = YES;
     [timer invalidate];
     timer = nil;
@@ -1108,50 +1218,76 @@ static NSError *playbackError(NSNotification *note) {
     jumpDirection = 0;
     jumpLabel.alpha = 0;
     seeking = NO;
+    if (!movie) {
+        [self publishPlayback];
+        [self updateIdleTimer];
+        return;
+    }
     BOOL native = [self usingSystemFullscreen];
     [self collapse];
-    [movie stop];
     if (native) {
         fullscreen = NO;
         tap.hidden = stats.hidden = NO;
         [delegate setCustomFullscreenActive:NO];
     }
-    BOOL compatible = stream.audioList && stream.audioFormat;
-    wantsPlayback = resumeInBackground && compatible && audioActive;
-    if (wantsPlayback) {
-        // The AAC engine starts at the segment containing the saved time.
-        // Keep the movie and its controls for the foreground handoff.
-        double start = stream.audioList.ended ? position : 0;
-        listening = [[TLListening alloc] initWithStream:stream position:start cache:nil delegate:self];
-        [listening startPaused:NO];
-        TLImportantLog(@"background audio format=%d position=%.2f", stream.audioFormat, start);
+    wantsPlayback = resumeInBackground && warmingAudio;
+    if (!wantsPlayback) {
+        [self releaseListening];
+        [movie stop];
+        TLImportantLog(@"background paused position=%.2f separateAudio=%d", position, stream.audioFormat != 0);
+    } else if (audioPrimed) {
+        [self finishAudioHandoff];
     } else {
-        TLImportantLog(@"background paused position=%.2f separateAudio=%d", position, compatible);
+        // Let the movie carry the sound until the first AAC buffer is ready.
+        TLImportantLog(@"background waiting for audio position=%.2f", position);
     }
     [self publishPlayback];
 }
 
+- (void)finishVideoHandoff {
+    if (!preparingVideo || !movie) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishVideoHandoff) object:nil];
+    preparingVideo = NO;
+    double current = listening ? listening.position : position;
+    [self releaseListening];
+    restoringPause = !wantsPlayback;
+    if (stream.audioList.ended && current > 0) [self seek:current];
+    if (wantsPlayback) [movie play];
+    else [movie pause];
+    TLImportantLog(@"foreground video handoff position=%.2f resume=%d", current, wantsPlayback);
+    [self stateChanged:nil];
+}
+
 - (void)becomeActive {
-    if (!suspended) return;
+    if (!suspended) {
+        if (warmingAudio) [self releaseListening];
+        return;
+    }
+    suspended = NO;
     if (!movie && listening) {
-        suspended = NO;
         if (wantsPlayback) [self markReady];
         [self stateChanged:nil];
         return;
     }
     if (!movie) return;
-    if (listening) {
-        position = listening.position;
-        [listening stop];
-        [listening release];
-        listening = nil;
-    }
-    BOOL resume = wantsPlayback;
     BOOL expandAgain = wasFullscreen && [delegate allowFullscreen];
-    suspended = resumeInBackground = wasFullscreen = NO;
+    resumeInBackground = wasFullscreen = NO;
+    if (warmingAudio) {
+        [self releaseListening];
+        if (movie.playbackState == MPMoviePlaybackStatePlaying) {
+            if (expandAgain && !fullscreen) [self toggleFullscreen];
+            [self stateChanged:nil];
+            return;
+        }
+        position = [self savedPosition];
+    }
+    if (listening) position = listening.position;
+    BOOL resume = wantsPlayback;
+    preparingVideo = listening && resume && ![listening buffering];
+    if (!preparingVideo) [self releaseListening];
     TLImportantLog(@"foreground playback resume=%d position=%.2f", resume, position);
-    // A stopped renderer may have been discarded by mediaserverd, even while paused.
-    [self restoreMovie:position paused:!resume];
+    if (preparingVideo) [self performSelector:@selector(finishVideoHandoff) withObject:nil afterDelay:5];
+    [self restoreMovie:position paused:!resume || preparingVideo];
     if (movie && expandAgain && !fullscreen) [self toggleFullscreen];
     if (movie) [self publishPlayback];
 }
@@ -1174,6 +1310,7 @@ static NSError *playbackError(NSNotification *note) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     suspended = resumeInBackground = wasFullscreen = wantsPlayback = buffering = NO;
     checkingRotation = restoringPause = NO;
+    away = returning = warmingAudio = audioPrimed = preparingVideo = NO;
     [movie stop];
     [movie release];
     movie = nil;

@@ -224,15 +224,45 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
         videos(j, child, items, seen, filter, continuation, insideShorts || shortShelf);
 }
 
-enum { PageSize = 40 };
+NSArray *TLTopicNames(void) {
+    return [NSArray arrayWithObjects:@"Home", @"Music", @"News", @"Sports", @"Live", nil];
+}
+
+NSArray *TLTopicIDs(void) {
+    return [NSArray arrayWithObjects:@"FEwhat_to_watch", @"UC-9-kyTW8ZkZNDHQJ6FgpwQ",
+        @"UCYfdidRxbB8Qhf0Nx7ioOYw", @"UCEgdi0XIXXZ-qJOFPf4JSKw", @"UC4R8DWoMoI7CAwX8_LjQHig", nil];
+}
+
+NSArray *TLRecommendations(NSArray *history, NSDictionary *related) {
+    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSDictionary *video in history) {
+        NSString *key = [video objectForKey:@"id"];
+        if (key) [seen addObject:key];
+    }
+    for (NSDictionary *video in history) {
+        NSString *key = [video objectForKey:@"id"];
+        if (!key) continue;
+        for (NSDictionary *candidate in [related objectForKey:key]) {
+            NSString *identifier = [candidate objectForKey:@"id"];
+            if (!TLVideoID(identifier) || [seen containsObject:identifier] ||
+                [[candidate objectForKey:@"short"] boolValue]) continue;
+            [items addObject:candidate];
+            [seen addObject:identifier];
+            if ([items count] == 4) return items;
+        }
+    }
+    return items;
+}
 
 @implementation TLVideoPage
-@synthesize continuation;
+@synthesize continuation, homeMix;
 
 - (id)initWithVideos:(NSArray *)list offset:(NSUInteger)start continuation:(NSString *)token {
     if ((self = [super init])) {
         videos = [list retain];
         offset = start;
+        pageSize = 40;
         continuation = [token copy];
     }
     return self;
@@ -241,25 +271,116 @@ enum { PageSize = 40 };
 - (void)dealloc {
     [videos release];
     [continuation release];
+    [homeMix release];
     [super dealloc];
 }
 
 - (NSArray *)items {
-    NSUInteger size = MIN((NSUInteger)PageSize, [videos count]-offset);
+    NSUInteger size = MIN(pageSize, [videos count]-offset);
     return [videos subarrayWithRange:NSMakeRange(offset, size)];
 }
 
 - (BOOL)hasNext {
-    return offset + PageSize < [videos count] || [continuation length] > 0;
+    return offset + pageSize < [videos count] || [continuation length] > 0 || homeMix != nil;
 }
 
 - (TLVideoPage *)nextLocalPage {
-    if (offset + PageSize >= [videos count]) return nil;
-    return [[[TLVideoPage alloc] initWithVideos:videos offset:offset+PageSize continuation:continuation] autorelease];
+    if (offset + pageSize >= [videos count]) return nil;
+    TLVideoPage *next = [[[TLVideoPage alloc] initWithVideos:videos offset:offset+pageSize continuation:continuation] autorelease];
+    return [next withPageSize:pageSize];
 }
 
 - (TLVideoPage *)pageWithoutContinuation {
-    return [[[TLVideoPage alloc] initWithVideos:videos offset:offset continuation:nil] autorelease];
+    TLVideoPage *last = [[[TLVideoPage alloc] initWithVideos:videos offset:offset continuation:nil] autorelease];
+    return [last withPageSize:pageSize];
+}
+
+- (TLVideoPage *)withPageSize:(NSUInteger)size {
+    pageSize = size == 80 ? 80 : 40;
+    return self;
+}
+
+- (NSArray *)allVideos {
+    return videos;
+}
+@end
+
+@implementation TLHomeMix
+- (id)initWithLimit:(NSUInteger)size suggestions:(NSArray *)items {
+    if ((self = [super init])) {
+        limit = size;
+        suggestions = [items copy];
+        queues = [[NSMutableDictionary alloc] init];
+        tokens = [[NSMutableDictionary alloc] init];
+        seen = [[NSMutableSet alloc] init];
+        for (NSString *topic in TLTopicIDs()) {
+            if (![topic isEqualToString:@"FEwhat_to_watch"]) [tokens setObject:@"" forKey:topic];
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [queues release];
+    [tokens release];
+    [seen release];
+    [suggestions release];
+    [super dealloc];
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    TLHomeMix *copy = [[TLHomeMix allocWithZone:zone] initWithLimit:limit suggestions:suggestions];
+    [copy->tokens setDictionary:tokens];
+    [copy->seen unionSet:seen];
+    for (NSString *key in queues)
+        [copy->queues setObject:[NSMutableArray arrayWithArray:[queues objectForKey:key]] forKey:key];
+    return copy;
+}
+
+- (NSString *)tokenForTopic:(NSString *)topic {
+    return [[queues objectForKey:topic] count] ? nil : [tokens objectForKey:topic];
+}
+
+- (void)addPage:(TLVideoPage *)page topic:(NSString *)topic {
+    NSString *token = page.continuation;
+    if (![token length] || [token isEqualToString:[tokens objectForKey:topic]]) [tokens removeObjectForKey:topic];
+    else [tokens setObject:token forKey:topic];
+    NSArray *items = [page allVideos];
+    if ([items count]) [queues setObject:[NSMutableArray arrayWithArray:items] forKey:topic];
+}
+
+- (TLVideoPage *)nextPage {
+    NSMutableArray *items = [NSMutableArray array];
+    NSArray *topics = TLTopicIDs();
+    NSUInteger suggestion = 0;
+    while ([items count] < limit && [queues count]) {
+        for (NSString *topic in topics) {
+            NSMutableArray *queue = [queues objectForKey:topic];
+            while ([queue count] && [items count] < limit) {
+                NSDictionary *item = [[[queue objectAtIndex:0] retain] autorelease];
+                [queue removeObjectAtIndex:0];
+                NSString *key = [item objectForKey:@"id"];
+                if (!TLVideoID(key) || [seen containsObject:key] || [[item objectForKey:@"short"] boolValue]) continue;
+                [seen addObject:key];
+                [items addObject:item];
+                break;
+            }
+            if (![queue count]) [queues removeObjectForKey:topic];
+        }
+        if ([items count] < limit && suggestion < [suggestions count]) {
+            NSDictionary *item = [suggestions objectAtIndex:suggestion++];
+            NSString *key = [item objectForKey:@"id"];
+            if (![seen containsObject:key]) {
+                [seen addObject:key];
+                [items addObject:item];
+            }
+        }
+    }
+    [suggestions release];
+    suggestions = nil;
+    TLVideoPage *page = [[[TLVideoPage alloc] initWithVideos:items offset:0 continuation:nil] autorelease];
+    if ([queues count] || [tokens count]) page.homeMix = self;
+    return [page withPageSize:limit];
 }
 @end
 

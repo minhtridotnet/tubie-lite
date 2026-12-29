@@ -35,7 +35,7 @@
     AudioQueueBufferRef freeBuffers[3], filling;
     AudioStreamPacketDescription packets[32];
     int freeCount, packetCount;
-    BOOL stopped, paused, started;
+    BOOL stopped, paused, started, priming;
     OSStatus error;
     double rate, offset, duration;
     long long sequence;
@@ -44,6 +44,7 @@
 @property(nonatomic,readonly) OSStatus error;
 - (id)initWithStream:(TLStream *)source position:(double)seconds cache:(TLAudioCache *)buffer delegate:(id<TLListeningDelegate>)target;
 - (void)startPaused:(BOOL)pause;
+- (void)prime;
 - (void)setPaused:(BOOL)pause;
 - (double)position;
 - (BOOL)buffering;

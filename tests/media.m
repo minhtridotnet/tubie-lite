@@ -228,7 +228,59 @@ static void checkLog(void) {
     [defaults removeObjectForKey:@"LogLevel"];
 }
 
+static NSDictionary *feedVideo(NSString *key, BOOL shortVideo) {
+    return [NSDictionary dictionaryWithObjectsAndKeys:key, @"id", [NSNumber numberWithBool:shortVideo], @"short", nil];
+}
+
+static void checkHomeMix(void) {
+    NSDictionary *a = feedVideo(@"aaaaaaaaaaa", NO), *b = feedVideo(@"bbbbbbbbbbb", NO);
+    NSDictionary *c = feedVideo(@"ccccccccccc", NO), *d = feedVideo(@"ddddddddddd", NO);
+    NSDictionary *shortVideo = feedVideo(@"eeeeeeeeeee", YES);
+    NSArray *history = [NSArray arrayWithObject:a];
+    NSArray *related = [NSArray arrayWithObjects:a, shortVideo, d, d, nil];
+    NSArray *suggestions = TLRecommendations(history, [NSDictionary dictionaryWithObject:related forKey:@"aaaaaaaaaaa"]);
+    assert([suggestions count] == 1 && [suggestions lastObject] == d);
+    assert(![TLRecommendations(nil, nil) count]);
+    NSArray *topics = TLTopicIDs();
+    assert([topics count] == 5 && [TLTopicNames() count] == 5);
+    NSString *music = [topics objectAtIndex:1], *news = [topics objectAtIndex:2];
+    TLHomeMix *mix = [[[TLHomeMix alloc] initWithLimit:3 suggestions:suggestions] autorelease];
+    TLVideoPage *first = [[[TLVideoPage alloc] initWithVideos:[NSArray arrayWithObjects:a, c, nil]
+                                                      offset:0 continuation:@"music-next"] autorelease];
+    TLVideoPage *second = [[[TLVideoPage alloc] initWithVideos:[NSArray arrayWithObjects:a, shortVideo, b, nil]
+                                                       offset:0 continuation:@"news-next"] autorelease];
+    [mix addPage:first topic:music];
+    [mix addPage:second topic:news];
+    [mix addPage:nil topic:[topics objectAtIndex:3]];
+    [mix addPage:nil topic:[topics objectAtIndex:4]];
+    TLHomeMix *preview = [[mix copy] autorelease];
+    TLVideoPage *page = [mix nextPage];
+    NSArray *expected = [NSArray arrayWithObjects:a, b, d, nil];
+    assert([[page items] isEqualToArray:expected] && [[[preview nextPage] items] isEqualToArray:expected]);
+    assert([page hasNext] && ![mix tokenForTopic:music]);
+    assert([[mix tokenForTopic:news] isEqualToString:@"news-next"]);
+    TLHomeMix *next = [[page.homeMix copy] autorelease];
+    [next addPage:second topic:news];
+    TLVideoPage *overflow = [next nextPage];
+    assert([[overflow items] count] == 1 && [[overflow items] lastObject] == c);
+    assert([[overflow.homeMix tokenForTopic:music] isEqualToString:@"music-next"]);
+    assert(![overflow.homeMix tokenForTopic:news]);
+    [next addPage:nil topic:music];
+    assert(![[next nextPage] hasNext]);
+}
+
 static void checkPages(void) {
+    for (NSUInteger count = 79; count <= 81; count++) {
+        NSMutableArray *videos = [NSMutableArray array];
+        for (NSUInteger i = 0; i < count; i++) [videos addObject:[NSNumber numberWithUnsignedInteger:i]];
+        TLVideoPage *first = [[[TLVideoPage alloc] initWithVideos:videos offset:0 continuation:nil] autorelease];
+        [first withPageSize:80];
+        assert([[first items] count] == MIN(count, 80) && [first hasNext] == (count > 80));
+        TLVideoPage *next = [first nextLocalPage];
+        assert([[next items] count] == (count > 80 ? 1 : 0) && ![next hasNext]);
+        if (next) assert([[[next items] lastObject] intValue] == 80);
+    }
+    assert(TLGridRows(80, 3) == 27 && TLGridRows(80, 4) == 20);
     for (int total = 39; total <= 41; total++) {
         NSMutableString *feed = [NSMutableString stringWithString:@"{\"contents\":["];
         for (int i = 0; i < total; i++) {
@@ -460,6 +512,7 @@ int main(void) {
     checkHD();
     checkAdvanced();
     checkPages();
+    checkHomeMix();
     checkAudioMode();
     checkPlayback();
     checkConnections();
