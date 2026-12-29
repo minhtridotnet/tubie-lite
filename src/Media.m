@@ -217,6 +217,12 @@ int TLApplyVideoInfo(TLStream *stream, TLVideoInfo *info, int status) {
     return status;
 }
 
+double TLPlaybackTime(double sample, double previous, double pending) {
+    if (isfinite(pending) && pending >= 0) return pending;
+    if (isfinite(sample) && sample > 0) return sample;
+    return isfinite(previous) && previous > 0 ? previous : 0;
+}
+
 double TLSeekTime(double position, double duration, int seconds) {
     if (!isfinite(position) || position < 0 || !isfinite(duration) || duration <= 0) return -1;
     return MAX(0.0, MIN(duration, position + seconds));

@@ -6,7 +6,7 @@
 - (void)hidePanel:(UIViewController *)panel;
 @end
 
-enum { Overview, Uploads, Live, Quality, Repair, SkipFailures, MusicOnly, AudioOnly, MiniAudio, AutoAudio };
+enum { Overview, Uploads, Live, Quality, Repair, SkipFailures, MusicOnly, AudioOnly, AutoAudio };
 static const int heights[] = {0, 144, 240, 360, 480, 720};
 
 static NSString *label(int height) {
@@ -138,7 +138,7 @@ static NSArray *clientList(NSInteger panel) {
         return TLQualityTier() ? 6 : 4;
     }
     if (panel == Repair) return 3;
-    return TLArmv6() ? AutoAudio : MiniAudio;
+    return TLArmv6() ? AutoAudio : AudioOnly;
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
@@ -156,7 +156,6 @@ static NSArray *clientList(NSInteger panel) {
 }
 
 static NSString *settingsKey(NSInteger row) {
-    if (row == MiniAudio) return @"MiniAudio";
     if (row == AutoAudio) return @"AutoAudio";
     if (row == AudioOnly) return @"AudioOnly";
     if (row == MusicOnly) return @"MusicOnly";
@@ -213,7 +212,7 @@ static NSString *settingsKey(NSInteger row) {
         NSInteger row = path.row + 1;
         NSArray *titles = [NSArray arrayWithObjects:@"Normal videos", @"Live streams", @"Resolution",
                            @"TubeRepair URL", @"Skip failed streams", @"Music Only", @"Audio Only",
-                           @"Audio Only in Miniplayer", @"Automatically play audio after video failure", nil];
+                           @"Automatically play audio after video failure", nil];
         cell.textLabel.text = [titles objectAtIndex:path.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (row == Uploads || row == Live) cell.detailTextLabel.text = [clientList(row) objectAtIndex:0];
@@ -222,14 +221,14 @@ static NSString *settingsKey(NSInteger row) {
         if (row == Repair) cell.detailTextLabel.text = [[settings stringForKey:@"TubeRepairURL"] length] ? @"Set" : @"Off";
         if (row >= SkipFailures) {
             cell.accessoryType = UITableViewCellAccessoryNone;
-            if (row == AutoAudio || row == MiniAudio) {
+            if (row == AutoAudio) {
                 cell.textLabel.numberOfLines = 2;
                 cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
             }
             UISwitch *toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
             toggle.tag = row;
             toggle.on = [settings boolForKey:settingsKey(row)];
-            if ((row == AutoAudio || row == MiniAudio) && [settings boolForKey:@"AudioOnly"]) {
+            if (row == AutoAudio && [settings boolForKey:@"AudioOnly"]) {
                 toggle.enabled = NO;
                 cell.textLabel.textColor = [UIColor grayColor];
             }

@@ -1,7 +1,7 @@
 #import "Media.h"
 
 typedef enum {
-    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster, TLAudio, TLRepair, TLTestRepair, TLVerifyMusic, TLAudioHLS, TLGridThumbnail
+    TLFeed, TLSearch, TLShorts, TLSuggest, TLDetail, TLComments, TLPlay, TLRetryHLS, TLThumbnail, TLRelated, TLPhonePoster, TLPadPoster, TLAudio, TLRepair, TLTestRepair, TLVerifyMusic, TLAudioHLS, TLGridThumbnail, TLTopicSearch
 } TLAction;
 
 @class TLJob, TLHomeMix;
@@ -51,7 +51,7 @@ NSDictionary *TLVideoDetails(TLJSON *json);
 NSArray *TLReadComments(TLJSON *json);
 NSArray *TLRecentSearches(NSArray *previous, NSString *term);
 BOOL TLVideoID(NSString *value);
-typedef enum { TLAllVideos, TLShortsOnly, TLHomeVideos } TLVideoFilter;
+typedef enum { TLAllVideos, TLShortsOnly, TLHomeVideos, TLLiveOnly } TLVideoFilter;
 NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter);
 
 @interface TLVideoPage : NSObject {
@@ -59,6 +59,7 @@ NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter);
     NSUInteger offset, pageSize;
     NSString *continuation;
     TLHomeMix *homeMix;
+    BOOL topicBrowse, topicSearch;
 }
 @property(nonatomic,readonly) NSString *continuation;
 @property(nonatomic,retain) TLHomeMix *homeMix;
@@ -67,7 +68,10 @@ NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter);
 - (NSArray *)items;
 - (TLVideoPage *)nextLocalPage;
 - (TLVideoPage *)pageWithoutContinuation;
+- (TLVideoPage *)avoidingRepeatedTokens:(NSSet *)visited;
 - (BOOL)hasNext;
+- (void)markTopicPage:(TLAction)action;
+- (BOOL)continueWithTopicSearch;
 @end
 
 TLVideoPage *TLReadVideoPage(TLJSON *json, int root, TLVideoFilter filter, NSSet *excluded);
@@ -75,6 +79,7 @@ int TLContinuationRoot(TLJSON *json);
 
 NSArray *TLTopicNames(void);
 NSArray *TLTopicIDs(void);
+NSString *TLTopicQuery(NSString *topic);
 NSArray *TLRecommendations(NSArray *history, NSDictionary *related);
 
 @interface TLHomeMix : NSObject <NSCopying> {

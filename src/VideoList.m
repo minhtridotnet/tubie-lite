@@ -178,10 +178,10 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
     int shelf = [j field:@"richShelfRenderer" in:node];
     BOOL shortShelf = [j field:@"reelShelfRenderer" in:node] || [j field:@"shortsShelfRenderer" in:node] ||
                       [[j string:[j field:@"isShorts" in:shelf]] boolValue];
-    if (shortShelf && filter == TLHomeVideos) return;
+    if (shortShelf && (filter == TLHomeVideos || filter == TLLiveOnly)) return;
     int shortNode = [j field:@"shortsLockupViewModel" in:node];
     if (!shortNode) shortNode = [j field:@"reelItemRenderer" in:node];
-    if (shortNode && filter == TLHomeVideos) return;
+    if (shortNode && (filter == TLHomeVideos || filter == TLLiveOnly)) return;
     if (shortNode) node = shortNode;
     int lockup = [j field:@"lockupViewModel" in:node];
     if (lockup) {
@@ -201,8 +201,10 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
         if (TLVideoID(videoID)) {
             if ([seen containsObject:videoID]) return;
             BOOL marked = insideShorts || shortNode || shortMarker(j, node);
-            if (filter == TLHomeVideos && marked) return;
+            if ((filter == TLHomeVideos || filter == TLLiveOnly) && marked) return;
             if (filter == TLShortsOnly && !marked && !shortDuration(j, node)) return;
+            NSString *duration = videoDuration(j, node);
+            if (filter == TLLiveOnly && ![duration isEqualToString:@"Live"]) return;
             NSString *name = [j text:title];
             if (![name length]) return;
             int byline = [j field:@"shortBylineText" in:node];
@@ -214,7 +216,7 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
             }
             NSString *channel = [j string:[j find:@"browseId" in:byline]] ?: @"";
             [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:videoID, @"id", name, @"title",
-                [j text:byline], @"author", channel, @"channel", videoDuration(j, node) ?: @"", @"duration",
+                [j text:byline], @"author", channel, @"channel", duration ?: @"", @"duration",
                 [NSNumber numberWithBool:marked || filter == TLShortsOnly], @"short", TLCategory(j, node), @"category", nil]];
             [seen addObject:videoID];
             return;
@@ -231,6 +233,13 @@ NSArray *TLTopicNames(void) {
 NSArray *TLTopicIDs(void) {
     return [NSArray arrayWithObjects:@"FEwhat_to_watch", @"UC-9-kyTW8ZkZNDHQJ6FgpwQ",
         @"UCYfdidRxbB8Qhf0Nx7ioOYw", @"UCEgdi0XIXXZ-qJOFPf4JSKw", @"UC4R8DWoMoI7CAwX8_LjQHig", nil];
+}
+
+NSString *TLTopicQuery(NSString *topic) {
+    NSUInteger index = [TLTopicIDs() indexOfObject:topic];
+    if (index == NSNotFound || !index) return nil;
+    return [[NSArray arrayWithObjects:@"", @"music videos", @"latest news", @"sports highlights", @"live stream", nil]
+            objectAtIndex:index];
 }
 
 NSArray *TLRecommendations(NSArray *history, NSDictionary *related) {
@@ -281,18 +290,34 @@ NSArray *TLRecommendations(NSArray *history, NSDictionary *related) {
 }
 
 - (BOOL)hasNext {
-    return offset + pageSize < [videos count] || [continuation length] > 0 || homeMix != nil;
+    return offset + pageSize < [videos count] || [continuation length] > 0 || homeMix != nil || topicBrowse;
+}
+
+- (void)markTopicPage:(TLAction)action {
+    topicBrowse = action == TLFeed;
+    topicSearch = action == TLTopicSearch;
+}
+
+- (BOOL)continueWithTopicSearch {
+    return topicSearch || (topicBrowse && ![continuation length]);
 }
 
 - (TLVideoPage *)nextLocalPage {
     if (offset + pageSize >= [videos count]) return nil;
     TLVideoPage *next = [[[TLVideoPage alloc] initWithVideos:videos offset:offset+pageSize continuation:continuation] autorelease];
+    next->topicBrowse = topicBrowse;
+    next->topicSearch = topicSearch;
     return [next withPageSize:pageSize];
 }
 
 - (TLVideoPage *)pageWithoutContinuation {
     TLVideoPage *last = [[[TLVideoPage alloc] initWithVideos:videos offset:offset continuation:nil] autorelease];
     return [last withPageSize:pageSize];
+}
+
+- (TLVideoPage *)avoidingRepeatedTokens:(NSSet *)visited {
+    if ([continuation length] && [visited containsObject:continuation]) return [self pageWithoutContinuation];
+    return self;
 }
 
 - (TLVideoPage *)withPageSize:(NSUInteger)size {

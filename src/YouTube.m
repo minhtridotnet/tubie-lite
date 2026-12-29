@@ -235,7 +235,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     if (![self cancelled]) {
         static NSString * const actions[] = {@"feed", @"search", @"shorts", @"suggest", @"detail",
-                                             @"comments", @"play", @"retry-hls", @"thumbnail", @"related", @"phone-poster", @"pad-poster", @"audio", @"repair", @"test-repair", @"music", @"audio-hls", @"grid-thumbnail"};
+                                             @"comments", @"play", @"retry-hls", @"thumbnail", @"related", @"phone-poster", @"pad-poster", @"audio", @"repair", @"test-repair", @"music", @"audio-hls", @"grid-thumbnail", @"topic-search"};
         TLLog(@"job action=%@ queue=%ldms", actions[action], TLMillisSince(queued));
         [TLHTTP setCurrentJob:self];
         result = [[self load] retain];
@@ -254,8 +254,11 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 
 - (TLVideoFilter)videoFilter {
     if (action == TLShorts) return TLShortsOnly;
-    if ((action == TLSearch && !showShorts) || (action == TLFeed && [TLTopicIDs() containsObject:input]))
-        return TLHomeVideos;
+    if (action == TLTopicSearch || action == TLFeed) {
+        if ([input isEqualToString:[TLTopicIDs() lastObject]]) return TLLiveOnly;
+        if ([TLTopicIDs() containsObject:input]) return TLHomeVideos;
+    }
+    if (action == TLSearch && !showShorts) return TLHomeVideos;
     return TLAllVideos;
 }
 
@@ -273,8 +276,8 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         TLVideoPage *batch = root ? [TLReadVideoPage(json, root, filter, excludedIDs) retain] : nil;
         [pool drain];
         if (!batch) return nil;
-        if ([batch.continuation length] && [visited containsObject:batch.continuation]) {
-            TLVideoPage *last = [batch pageWithoutContinuation];
+        TLVideoPage *last = [batch avoidingRepeatedTokens:visited];
+        if (last != batch) {
             [batch release];
             return last;
         }
@@ -360,10 +363,29 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     return received || [[page items] count] ? page : nil;
 }
 
+- (TLVideoPage *)searchTopic {
+    NSString *query = TLTopicQuery(input);
+    if (!query) return nil;
+    TLJSON *json = call(@"search", [@"\"query\":" stringByAppendingString:quote(query)], Web, NULL);
+    if (!json) return nil;
+    TLVideoPage *batch = TLReadVideoPage(json, [json field:@"contents" in:1], [self videoFilter], excludedIDs);
+    [batch markTopicPage:TLTopicSearch];
+    return batch;
+}
+
 - (id)load {
     if (action == TLRepair || action == TLTestRepair) return [self repair];
     if (action == TLVerifyMusic) return [self verifyMusic];
-    if ([continuation length]) return [self loadContinuation];
+    if ([continuation length]) {
+        TLVideoPage *batch = [self loadContinuation];
+        if (action == TLTopicSearch || (action == TLFeed && TLTopicQuery(input))) {
+            [batch markTopicPage:action];
+            if (batch && ![[batch items] count] && ![batch.continuation length] && action == TLFeed)
+                return [self searchTopic];
+        }
+        return batch;
+    }
+    if (action == TLTopicSearch) return [self searchTopic];
     if (action == TLThumbnail || action == TLGridThumbnail || action == TLPhonePoster || action == TLPadPoster) {
         NSURL *url = action == TLThumbnail ? TLThumbnailURL(input) : TLPosterURL(input, action == TLPadPoster);
         NSData *image = [TLHTTP fetch:url headers:nil body:nil limit:action == TLThumbnail ? 64*1024 : 256*1024];
@@ -395,7 +417,12 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     }
     if (action == TLFeed) {
         if ([input isEqualToString:@"FEwhat_to_watch"]) return [self loadHome];
-        return [self browse:input token:nil];
+        TLVideoPage *batch = [self browse:input token:nil];
+        if (TLTopicQuery(input)) {
+            if (batch && ![[batch items] count] && ![batch.continuation length]) return [self searchTopic];
+            [batch markTopicPage:TLFeed];
+        }
+        return batch;
     }
     if (action == TLComments) {
         TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, NULL);

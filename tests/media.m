@@ -269,6 +269,40 @@ static void checkHomeMix(void) {
     assert(![[next nextPage] hasNext]);
 }
 
+static void checkTopicPages(void) {
+    NSArray *topics = TLTopicIDs();
+    assert(!TLTopicQuery([topics objectAtIndex:0]) && !TLTopicQuery(@"channel"));
+    for (NSUInteger i = 1; i < [topics count]; i++) assert([TLTopicQuery([topics objectAtIndex:i]) length]);
+
+    TLJSON *feed = parse(@"[{\"videoRenderer\":{\"title\":\"Broadcast\",\"videoId\":\"abcdefghij1\",\"isLive\":true}},"
+                         "{\"videoRenderer\":{\"title\":\"Replay\",\"videoId\":\"abcdefghij2\",\"isLive\":false}},"
+                         "{\"reelItemRenderer\":{\"headline\":\"Short\",\"videoId\":\"abcdefghij3\",\"isLive\":true}},"
+                         "{\"continuationItemRenderer\":{\"continuationCommand\":{\"token\":\"more\"}}}]");
+    TLVideoPage *page = TLReadVideoPage(feed, 1, TLLiveOnly, nil);
+    assert([[page items] count] == 1 && [page.continuation isEqualToString:@"more"]);
+    [page markTopicPage:TLFeed];
+    assert([page hasNext] && ![page continueWithTopicSearch]);
+    TLVideoPage *repeated = [page avoidingRepeatedTokens:[NSSet setWithObject:@"more"]];
+    assert(![repeated hasNext] && [[repeated items] isEqualToArray:[page items]]);
+    [repeated markTopicPage:TLFeed];
+    assert([repeated hasNext] && [repeated continueWithTopicSearch]);
+
+    NSSet *excluded = [NSSet setWithObject:@"abcdefghij1"];
+    TLVideoPage *search = TLReadVideoPage(feed, 1, TLHomeVideos, excluded);
+    [search markTopicPage:TLTopicSearch];
+    assert([[search items] count] == 1 && [search hasNext] && [search continueWithTopicSearch]);
+    assert(![[search avoidingRepeatedTokens:[NSSet setWithObject:@"more"]] hasNext]);
+    assert(![[TLReadVideoPage(feed, 1, TLLiveOnly, excluded) items] count]);
+
+    NSMutableArray *overflow = [NSMutableArray array];
+    for (int i = 0; i < 81; i++) [overflow addObject:feedVideo([NSString stringWithFormat:@"%011d", i], NO)];
+    TLVideoPage *browse = [[[TLVideoPage alloc] initWithVideos:overflow offset:0 continuation:nil] autorelease];
+    [browse withPageSize:80];
+    [browse markTopicPage:TLFeed];
+    TLVideoPage *last = [browse nextLocalPage];
+    assert([[last items] count] == 1 && [last continueWithTopicSearch] && [last hasNext]);
+}
+
 static void checkPages(void) {
     for (NSUInteger count = 79; count <= 81; count++) {
         NSMutableArray *videos = [NSMutableArray array];
@@ -513,6 +547,7 @@ int main(void) {
     checkAdvanced();
     checkPages();
     checkHomeMix();
+    checkTopicPages();
     checkAudioMode();
     checkPlayback();
     checkConnections();
@@ -653,6 +688,12 @@ int main(void) {
     ordered = TLPreferBaseline([NSArray arrayWithObjects:one, selected, same, nil]);
     assert([ordered objectAtIndex:0] == same && [ordered objectAtIndex:1] == one);
     assert([ordered lastObject] == selected);
+    assert(TLPlaybackTime(0, 0, -1) == 0);
+    assert(TLPlaybackTime(0, 77.37, -1) == 77.37);
+    assert(TLPlaybackTime(-1, 77.37, -1) == 77.37);
+    assert(TLPlaybackTime(78.1, 77.37, -1) == 78.1);
+    assert(TLPlaybackTime(77.37, 77.37, 0) == 0);
+    assert(TLPlaybackTime(0, 77.37, 25) == 25);
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
     assert(TLSeekTime(57, 60, 30) - 57 == 3 && TLSeekTime(2, 60, -15) - 2 == -2);
     double jump = 25;
