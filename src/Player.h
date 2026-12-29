@@ -23,7 +23,7 @@ BOOL TLBackgroundEnabled(void);
 @end
 
 @interface TLPlayer : UIView <TLListeningDelegate> {
-    MPMoviePlayerController *movie, *audioMovie;
+    MPMoviePlayerController *movie;
     TLListening *listening;
     TLAudioCache *cache;
     BOOL idleChanged, oldIdle;
@@ -42,7 +42,8 @@ BOOL TLBackgroundEnabled(void);
     NSTimer *timer;
     CGRect smallFrame;
     BOOL inlinePlayer, seeking, fullscreen, ready, audioActive, buffering;
-    BOOL backgroundLoop, suppressControls;
+    BOOL suppressControls, checkingRotation, restoringPause;
+    NSTimeInterval rotationPosition;
     NSTimeInterval lastPosition, pendingPosition, jumpOrigin, jumpTarget, lastJump;
     int jumpDirection;
     BOOL recheckedPosition;
@@ -74,5 +75,7 @@ BOOL TLBackgroundEnabled(void);
 - (void)becomeActive;
 - (void)collapse;
 - (void)refreshInlineFrame:(CGRect)frame;
+- (void)willRotate;
+- (void)didRotate;
 - (BOOL)usingSystemFullscreen;
 @end

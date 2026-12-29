@@ -5,6 +5,7 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+from package import package_metadata, deb_name
 
 def check(data):
     def word(pos):
@@ -41,7 +42,7 @@ def check(data):
 def bundle(read):
     info = plistlib.loads(read("Info.plist"))
     assert info["CFBundleIdentifier"] == "com.minhtridotnet.tubielite"
-    assert info["CFBundleVersion"] == "0.1.0"
+    assert info["CFBundleVersion"] == package_metadata()["Version"]
     assert info["UIBackgroundModes"] == ["audio"]
     assert info["UIDeviceFamily"] == [1, 2] and info["MinimumOSVersion"] == "3.1.3"
     for file in ["cacert.pem", "licenses/LICENSE", "licenses/MbedTLS.txt", "licenses/MPL-2.0.txt",
@@ -57,15 +58,18 @@ def bundle(read):
 
 if __name__ == "__main__":
     output = Path("packages")
-    deb = output / "TubieLite-0.1.0.deb"
-    for key, expected in [("Package", "com.minhtridotnet.tubielite"), ("Version", "0.1.0"), ("Architecture", "iphoneos-arm")]:
+    fields = package_metadata()
+    assert fields["Package"] == "com.minhtridotnet.tubielite"
+    assert fields["Architecture"] == "iphoneos-arm"
+    deb = output / deb_name(fields)
+    for key, expected in fields.items():
         assert subprocess.check_output(["dpkg-deb", "-f", deb, key]).decode().strip() == expected
     with tempfile.TemporaryDirectory() as temp:
         subprocess.run(["dpkg-deb", "-x", deb, temp], check=True)
         app = Path(temp) / "Applications/TubieLite.app"
         binary = bundle(lambda name: (app / name).read_bytes())
         assert (app / "TubieLite").stat().st_mode & 0o111
-    with zipfile.ZipFile(output / "TubieLite-0.1.0.ipa") as archive:
+    with zipfile.ZipFile(output / ("TubieLite-" + fields["Version"] + ".ipa")) as archive:
         assert binary == bundle(lambda name: archive.read("Payload/TubieLite.app/" + name))
         assert archive.getinfo("Payload/TubieLite.app/TubieLite").external_attr >> 16 & 0o111
     print("Both packages contain armv6 and armv7 with iOS 3.1.3 and SHA-1 signatures.")

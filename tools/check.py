@@ -3,11 +3,12 @@ import plistlib
 import re
 import struct
 import zlib
+from package import package_metadata
 
 resources = Path("Resources")
 info = plistlib.loads((resources / "Info.plist").read_bytes())
 assert info["CFBundleIdentifier"] == "com.minhtridotnet.tubielite"
-assert info["CFBundleVersion"] == "0.1.0"
+assert info["CFBundleVersion"] == package_metadata()["Version"]
 assert info["UIBackgroundModes"] == ["audio"]
 assert info["UIDeviceFamily"] == [1, 2] and info["MinimumOSVersion"] == "3.1.3"
 assert "Copyright (c) 2026 Samcejko" in Path("LICENSE").read_text()

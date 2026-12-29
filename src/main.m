@@ -5,7 +5,6 @@
 #import "Transport.h"
 #import "LogViewer.h"
 #import "Advanced.h"
-#import <QuartzCore/QuartzCore.h>
 #include <sys/sysctl.h>
 #include <math.h>
 
@@ -95,6 +94,7 @@ static NSArray *destinations(void) {
     UITableView *infoTable, *relatedTable;
     BOOL changingLayout, legacyPinned;
     BOOL commentsSheet, presentingComments;
+    CGFloat commentsWidth;
     BOOL searchIncludesShorts;
     UIButton *play, *audioButton, *replayButton;
     TLStream *prepared, *videoBackup;
@@ -108,7 +108,6 @@ static NSArray *destinations(void) {
     UIButton *retryButton;
     UILabel *titleLabel, *subtitleLabel, *descriptionLabel;
     UIActionSheet *actionSheet;
-    UIView *actionOverlay;
     BOOL retry, visible, starting, playWhenReady, firstAppearance, unavailable, loadingPage;
     BOOL loop, replay, offerAudio, audioMode, reusedAudio, audioRetried;
     BOOL showingRecent, retried, hiddenPlayback, miniAudio, pausedForMini;
@@ -134,6 +133,7 @@ static NSArray *destinations(void) {
     UITabBarController *container;
     TLPage *activePage;
     UIView *nowPlaying;
+    BOOL miniVisible;
     UIButton *pauseButton, *closeButton, *returnButton;
     UIActivityIndicatorView *miniSpinner;
     BOOL customFullscreenActive;
@@ -149,7 +149,6 @@ static NSArray *destinations(void) {
 - (void)showPanel:(UIViewController *)panel;
 - (void)hidePanel:(UIViewController *)panel;
 - (void)refreshPlayback;
-- (void)positionMiniInView:(UIView *)view;
 - (BOOL)backgrounded;
 - (void)setCustomFullscreenActive:(BOOL)active;
 - (void)layoutStatusBar;
@@ -231,6 +230,44 @@ static UIImage *tabImage(NSString *title) {
 - (void)showRecentSearches;
 - (void)start;
 - (NSString *)settingKey:(NSString *)item;
+@end
+
+@interface TLCommentCell : UITableViewCell {
+    UILabel *author, *body;
+}
+- (void)setComment:(NSDictionary *)comment;
+@end
+
+@implementation TLCommentCell
+- (id)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)identifier {
+    if ((self = [super initWithStyle:style reuseIdentifier:identifier])) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        author = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+        author.font = [UIFont boldSystemFontOfSize:14];
+        author.textColor = [UIColor colorWithRed:0.23 green:0.54 blue:0.82 alpha:1];
+        [self.contentView addSubview:author];
+        body = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
+        body.numberOfLines = 0;
+        body.font = [UIFont systemFontOfSize:15];
+        body.lineBreakMode = UILineBreakModeWordWrap;
+        [self.contentView addSubview:body];
+    }
+    return self;
+}
+
+- (void)setComment:(NSDictionary *)comment {
+    author.text = [comment objectForKey:@"author"];
+    body.text = [comment objectForKey:@"text"];
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize size = self.contentView.bounds.size;
+    CGFloat width = MAX(1, size.width-30);
+    author.frame = CGRectMake(15, 8, width, 19);
+    body.frame = CGRectMake(15, 31, width, MAX(0, size.height-40));
+}
 @end
 
 @interface TLGridCell : UITableViewCell {
@@ -474,7 +511,6 @@ static UIImage *tabImage(NSString *title) {
         playerPanel.frame = panelFrame;
         [scrollView bringSubviewToFront:playerPanel];
     }
-    [app() positionMiniInView:scrollView];
 }
 
 - (void)showStatus:(NSString *)text loading:(BOOL)loadingNow retry:(BOOL)canRetry {
@@ -727,6 +763,7 @@ static UIImage *tabImage(NSString *title) {
     if (!commentsSheet) [app() showPanel:self];
     if (search) [self layoutSearch];
     [app() layoutStatusBar];
+    if (page == Comments && commentsWidth != self.tableView.bounds.size.width) [self.tableView reloadData];
     if (page == Detail) [self layoutDetail];
     if (!firstAppearance) {
         if (page == Detail && !starting && !playback && !playWhenReady) [self restorePoster];
@@ -952,8 +989,10 @@ static UITextField *searchFieldInView(UIView *view) {
     descriptionLabel.font = [UIFont systemFontOfSize:14];
     descriptionLabel.numberOfLines = 0;
     [header addSubview:descriptionLabel];
-    [header addSubview:playerPanel];
     self.tableView.tableHeaderView = header;
+    // Keep the iPad movie in its original window while the header moves between tables.
+    if (pad()) [self.tableView addSubview:playerPanel];
+    else [header addSubview:playerPanel];
     self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithTitle:@"Actions"
         style:UIBarButtonItemStyleBordered target:self action:@selector(actions)] autorelease];
     [self updatePlayTitle];
@@ -976,7 +1015,7 @@ static UITextField *searchFieldInView(UIView *view) {
     UITableView *outer = self.tableView;
     UITableView *previous = [self listTable];
     UIView *header = [[(infoTable ?: outer).tableHeaderView retain] autorelease];
-    UIView *panel = [[playerPanel retain] autorelease];
+    UIView *panel = pad() ? nil : [[playerPanel retain] autorelease];
     CGFloat scroll = (infoTable ?: outer).contentOffset.y;
     NSIndexPath *first = nil;
     for (NSIndexPath *path in [previous indexPathsForVisibleRows]) {
@@ -991,7 +1030,7 @@ static UITextField *searchFieldInView(UIView *view) {
         outer.tableHeaderView = nil;
         outer.scrollEnabled = NO;
         outer.separatorStyle = UITableViewCellSeparatorStyleNone;
-        [outer addSubview:panel];
+        if (panel) [outer addSubview:panel];
         infoTable = [[[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain] autorelease];
         infoTable.rowHeight = 72;
         if (pad()) {
@@ -1010,7 +1049,7 @@ static UITextField *searchFieldInView(UIView *view) {
         [relatedTable removeFromSuperview];
         [infoTable removeFromSuperview];
         relatedTable = infoTable = nil;
-        [header addSubview:panel];
+        if (panel) [header addSubview:panel];
         outer.tableHeaderView = header;
         outer.scrollEnabled = YES;
         outer.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
@@ -1075,22 +1114,29 @@ static UITextField *searchFieldInView(UIView *view) {
     }
     header.frame = CGRectMake(0, 0, width, height+12);
     details.tableHeaderView = header;
-    if (legacyPinned) [details bringSubviewToFront:playerPanel];
+    if (pad() || legacyPinned) [self.tableView bringSubviewToFront:playerPanel];
     changingLayout = NO;
+}
+
+- (void)willRotateToInterfaceOrientation:(UIInterfaceOrientation)orientation duration:(NSTimeInterval)duration {
+    [super willRotateToInterfaceOrientation:orientation duration:duration];
+    if (page == Detail && pad()) [player willRotate];
 }
 
 - (void)willAnimateRotationToInterfaceOrientation:(UIInterfaceOrientation)orientation duration:(NSTimeInterval)duration {
     [super willAnimateRotationToInterfaceOrientation:orientation duration:duration];
     if (search) [self layoutSearch];
-    if (actionOverlay) [self dismissActions];
     if (page == Detail) [self layoutDetail];
     [app() layoutStatusBar];
 }
 
 - (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)old {
     if (search) [self layoutSearch];
-    if (page == Detail) [self layoutDetail];
     [app() layoutStatusBar];
+    if (page == Detail) {
+        [self layoutDetail];
+        if (pad()) [player didRotate];
+    }
     [app() refreshPlayback];
     if (page == Comments || page == Settings || page == About || page == Library || page == Interval || pad()) [[self listTable] reloadData];
     if (message && !message.hidden) [self showStatus:message.text loading:[spinner isAnimating] retry:!retryButton.hidden];
@@ -1124,78 +1170,6 @@ static UITextField *searchFieldInView(UIView *view) {
     presentingComments = NO;
 }
 
-// Tubie's playback settings use the system sheet before iOS 7.
-static UIImage *playbackButtonImage(void) {
-    static UIImage *image;
-    if (image) return image;
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(25, 42), NO, 0);
-    CGRect rect = CGRectMake(0.5, 0.5, 24, 41);
-    UIBezierPath *outline = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:5];
-    [outline addClip];
-    CGFloat colors[] = {0.46, 0.57, 0.72, 1, 0.22, 0.34, 0.52, 1};
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, colors, NULL, 2);
-    CGContextRef context = UIGraphicsGetCurrentContext();
-    CGContextDrawLinearGradient(context, gradient, rect.origin, CGPointMake(0.5, 41.5), 0);
-    CGGradientRelease(gradient);
-    CGColorSpaceRelease(space);
-    [[UIColor colorWithWhite:1 alpha:0.25] setFill];
-    UIRectFill(CGRectMake(0, 0, 25, 42*0.46));
-    [[UIColor colorWithWhite:0 alpha:0.55] setStroke];
-    outline.lineWidth = 1;
-    [outline stroke];
-    image = [[UIGraphicsGetImageFromCurrentImageContext() stretchableImageWithLeftCapWidth:12 topCapHeight:21] retain];
-    UIGraphicsEndImageContext();
-    return image;
-}
-
-- (void)showPadActions:(NSArray *)titles {
-    UIView *host = self.navigationController.view;
-    UIButton *overlay = [UIButton buttonWithType:UIButtonTypeCustom];
-    actionOverlay = overlay;
-    overlay.frame = host.bounds;
-    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-    [overlay addTarget:self action:@selector(dismissActions) forControlEvents:UIControlEventTouchUpInside];
-    [host addSubview:overlay];
-
-    CGSize size = overlay.bounds.size;
-    CGFloat width = MIN(460, size.width-20);
-    CGFloat height = MIN(size.height-80, 64+[titles count]*49);
-    CGRect frame = CGRectMake((size.width-width)/2, size.height-height-20, width, height);
-    UIScrollView *panel = [[[UIScrollView alloc] initWithFrame:frame] autorelease];
-    panel.backgroundColor = [UIColor colorWithWhite:0.28 alpha:1];
-    panel.layer.cornerRadius = 9;
-    panel.layer.borderWidth = 1;
-    panel.layer.borderColor = [UIColor colorWithWhite:0.75 alpha:1].CGColor;
-    panel.contentSize = CGSizeMake(width, 54+[titles count]*49);
-    [overlay addSubview:panel];
-
-    UILabel *heading = [[[UILabel alloc] initWithFrame:CGRectMake(12, 10, width-24, 32)] autorelease];
-    heading.text = @"Playback settings";
-    heading.font = [UIFont boldSystemFontOfSize:18];
-    heading.textAlignment = UITextAlignmentCenter;
-    heading.textColor = [UIColor whiteColor];
-    heading.backgroundColor = [UIColor clearColor];
-    heading.shadowColor = [UIColor blackColor];
-    heading.shadowOffset = CGSizeMake(0, -1);
-    [panel addSubview:heading];
-
-    for (NSUInteger i = 0; i < [titles count]; i++) {
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-        button.frame = CGRectMake(9, 48+i*49, width-18, 42);
-        button.tag = i;
-        button.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-        button.titleLabel.shadowColor = [UIColor colorWithWhite:0 alpha:0.65];
-        button.titleLabel.shadowOffset = CGSizeMake(0, -1);
-        [button setTitle:[titles objectAtIndex:i] forState:UIControlStateNormal];
-        [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        [button setBackgroundImage:playbackButtonImage() forState:UIControlStateNormal];
-        [button addTarget:self action:@selector(actionPressed:) forControlEvents:UIControlEventTouchUpInside];
-        [panel addSubview:button];
-    }
-}
-
 - (void)actions {
     NSMutableArray *titles = [NSMutableArray arrayWithObjects:@"Watch Later", @"Subscribe", @"Stats for Nerds", @"Loop", nil];
     NSMutableIndexSet *selected = [NSMutableIndexSet indexSet];
@@ -1212,11 +1186,6 @@ static UIImage *playbackButtonImage(void) {
             [titles replaceObjectAtIndex:i withObject:title];
         }
     }
-    if (pad() && [[[UIDevice currentDevice] systemVersion] integerValue] >= 7) {
-        [titles addObject:@"Cancel"];
-        [self showPadActions:titles];
-        return;
-    }
     actionSheet = [[UIActionSheet alloc] initWithTitle:pad() ? @"Playback settings" : nil
         delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil];
     for (NSString *title in titles) [actionSheet addButtonWithTitle:title];
@@ -1230,8 +1199,6 @@ static UIImage *playbackButtonImage(void) {
     [actionSheet dismissWithClickedButtonIndex:actionSheet.cancelButtonIndex animated:NO];
     [actionSheet release];
     actionSheet = nil;
-    [actionOverlay removeFromSuperview];
-    actionOverlay = nil;
 }
 
 - (void)actionSheet:(UIActionSheet *)sheet didDismissWithButtonIndex:(NSInteger)index {
@@ -1239,12 +1206,6 @@ static UIImage *playbackButtonImage(void) {
     actionSheet = nil;
     [sheet autorelease];
     if (index != sheet.cancelButtonIndex) [self performAction:index];
-}
-
-- (void)actionPressed:(UIButton *)button {
-    NSInteger index = button.tag;
-    [self dismissActions];
-    [self performAction:index];
 }
 
 - (void)performAction:(NSInteger)index {
@@ -1715,6 +1676,7 @@ static UIImage *playbackButtonImage(void) {
     if (page == Search && [[self itemAtPath:path] isKindOfClass:[NSString class]]) return 44;
     if ([self columns] > 1) return floor((table.bounds.size.width/[self columns] - 20)*9/16) + 82;
     if (page != Comments) return table.rowHeight;
+    commentsWidth = table.bounds.size.width;
     NSString *text = [[items objectAtIndex:path.row] objectForKey:@"text"];
     CGFloat width = MAX(1, table.bounds.size.width-30);
     CGSize size = [text sizeWithFont:[UIFont systemFontOfSize:15] constrainedToSize:CGSizeMake(width, 1000000)
@@ -1762,31 +1724,9 @@ static UIImage *playbackButtonImage(void) {
         return grid;
     }
     if (page == Comments) {
-        UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"comment"];
-        if (!cell) {
-            cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"comment"] autorelease];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            UILabel *author = [[[UILabel alloc] initWithFrame:CGRectMake(15, 8, table.bounds.size.width-30, 19)] autorelease];
-            author.tag = 11;
-            author.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-            author.font = [UIFont boldSystemFontOfSize:14];
-            author.textColor = [UIColor colorWithRed:0.23 green:0.54 blue:0.82 alpha:1];
-            [cell.contentView addSubview:author];
-            UILabel *body = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
-            body.tag = 10;
-            body.numberOfLines = 0;
-            body.font = [UIFont systemFontOfSize:15];
-            body.lineBreakMode = UILineBreakModeWordWrap;
-            body.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-            [cell.contentView addSubview:body];
-        }
-        NSDictionary *comment = [items objectAtIndex:path.row];
-        UILabel *body = (UILabel *)[cell.contentView viewWithTag:10];
-        CGFloat height = [self tableView:table heightForRowAtIndexPath:path];
-        body.frame = CGRectMake(15, 31, MAX(1, table.bounds.size.width-30), height-41);
-        body.text = [comment objectForKey:@"text"];
-        UILabel *author = (UILabel *)[cell.contentView viewWithTag:11];
-        author.text = [comment objectForKey:@"author"];
+        TLCommentCell *cell = (TLCommentCell *)[table dequeueReusableCellWithIdentifier:@"comment"];
+        if (!cell) cell = [[[TLCommentCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"comment"] autorelease];
+        [cell setComment:[items objectAtIndex:path.row]];
         return cell;
     }
     if (page == About) {
@@ -2125,11 +2065,15 @@ static UIImage *playbackButtonImage(void) {
     }
 }
 
-- (void)positionMiniInView:(UIView *)view {
-    if (!view || nowPlaying.superview != view || nowPlaying.hidden) return;
-    CGRect bounds = view.bounds;
-    nowPlaying.frame = CGRectMake(bounds.origin.x, CGRectGetMaxY(bounds)-52, bounds.size.width, 52);
-    [view bringSubviewToFront:nowPlaying];
+- (CGRect)miniFrame {
+    UIView *host = container.view;
+    UITabBar *bar = container.tabBar;
+    CGFloat bottom = CGRectGetMaxY(host.bounds);
+    if (!bar.hidden && bar.superview) {
+        CGRect tabs = [bar convertRect:bar.bounds toView:host];
+        bottom = MIN(bottom, CGRectGetMinY(tabs));
+    }
+    return CGRectMake(0, bottom-52, host.bounds.size.width, 52);
 }
 
 - (void)showPanel:(UIViewController *)panel {
@@ -2142,14 +2086,13 @@ static UIImage *playbackButtonImage(void) {
 
 - (void)hidePanel:(UIViewController *)panel {
     if (currentPanel != panel) return;
+    // The row stays on the tab controller while the navigation stack changes.
     [self reserveHeight:0];
     currentPanel = nil;
-    // Leave the row in the departing view until the next panel takes ownership.
-    [self performSelector:@selector(detachMini) withObject:nil afterDelay:0.4];
 }
 
 - (void)detachMini {
-    if (activePage && currentPanel && currentPanel != activePage) return;
+    if (miniVisible) return;
     nowPlaying.hidden = YES;
     [nowPlaying removeFromSuperview];
     [miniSpinner stopAnimating];
@@ -2191,12 +2134,20 @@ static UIImage *playbackButtonImage(void) {
         [activePage resetPlayback];
         return;
     }
-    BOOL show = activePage && currentPanel && currentPanel != activePage;
+    if (activePage && !currentPanel) return;
+    BOOL show = activePage && currentPanel != activePage;
     [self reserveHeight:show ? 52 : 0];
     if (!show) {
-        if (!activePage) [self detachMini];
-        else if (currentPanel == activePage)
-            [self performSelector:@selector(detachMini) withObject:nil afterDelay:0.4];
+        BOOL returning = miniVisible && activePage && currentPanel == activePage;
+        miniVisible = NO;
+        if (returning) {
+            [UIView beginAnimations:nil context:nil];
+            [UIView setAnimationDuration:0.25];
+            [UIView setAnimationBeginsFromCurrentState:YES];
+            nowPlaying.frame = CGRectOffset(nowPlaying.frame, 0, 52);
+            [UIView commitAnimations];
+            [self performSelector:@selector(detachMini) withObject:nil afterDelay:0.25];
+        } else if (!activePage) [self detachMini];
         return;
     }
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(detachMini) object:nil];
@@ -2233,10 +2184,20 @@ static UIImage *playbackButtonImage(void) {
         [closeButton setImage:TLPlaybackIcon(TLCloseIcon) forState:UIControlStateNormal];
         [nowPlaying addSubview:closeButton];
     }
-    UIView *host = currentPanel.view;
+    UIView *host = container.view;
+    BOOL entering = !miniVisible;
+    miniVisible = YES;
     if (nowPlaying.superview != host) [host addSubview:nowPlaying];
     nowPlaying.hidden = NO;
-    [self positionMiniInView:host];
+    CGRect frame = [self miniFrame];
+    if (entering) {
+        nowPlaying.frame = CGRectOffset(frame, 0, 52);
+        [UIView beginAnimations:nil context:nil];
+        [UIView setAnimationDuration:0.25];
+        [UIView setAnimationBeginsFromCurrentState:YES];
+    }
+    if (!CGRectEqualToRect(nowPlaying.frame, frame)) nowPlaying.frame = frame;
+    if (entering) [UIView commitAnimations];
     CGFloat width = host.bounds.size.width;
     miniTitle.frame = CGRectMake(72, 5, MAX(0, width-164), 22);
     miniChannel.frame = CGRectMake(72, 26, MAX(0, width-164), 20);

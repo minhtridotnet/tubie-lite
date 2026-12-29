@@ -4,7 +4,6 @@
 @protocol TLAdvancedPanel
 - (void)showPanel:(UIViewController *)panel;
 - (void)hidePanel:(UIViewController *)panel;
-- (void)positionMiniInView:(UIView *)view;
 @end
 
 enum { Overview, Uploads, Live, Quality, Repair, SkipFailures, MusicOnly, AudioOnly, MiniAudio, AutoAudio };
@@ -65,10 +64,6 @@ static NSArray *clientList(NSInteger panel) {
     [super viewWillAppear:animated];
     [(id<TLAdvancedPanel>)[[UIApplication sharedApplication] delegate] showPanel:self];
     [self.tableView reloadData];
-}
-
-- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    [(id<TLAdvancedPanel>)[[UIApplication sharedApplication] delegate] positionMiniInView:scrollView];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {

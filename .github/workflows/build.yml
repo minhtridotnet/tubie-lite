@@ -65,6 +65,7 @@ jobs:
           tar -xf "$RUNNER_TEMP/sdk.tar" -C "$THEOS/sdks"
           test -f "$THEOS/sdks/iPhoneOS5.1.sdk/usr/include/stdio.h"
       - name: Build and sign both slices
+        id: packages
         run: |
           set -euo pipefail
           bash tools/dependencies.sh
@@ -77,8 +78,12 @@ jobs:
             if grep -E 'NSConcrete.*Block|_Block_|_dispatch_|_objc_(retain|release|storeStrong|storeWeak)|NSJSONSerialization|UICollectionView|_clock_gettime|_SecRandomCopyBytes' "$RUNNER_TEMP/imports"; then exit 1; fi
           done
           python3 tools/verify.py
+          version=$(dpkg-deb -f packages/*.deb Version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: TubieLite-0.1.0
-          path: packages/*
+          name: TubieLite-${{ steps.packages.outputs.version }}
+          path: |
+            packages/com.minhtridotnet.tubielite_${{ steps.packages.outputs.version }}_iphoneos-arm.deb
+            packages/TubieLite-${{ steps.packages.outputs.version }}.ipa
           if-no-files-found: error

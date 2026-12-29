@@ -18,7 +18,6 @@
     unsigned long long bytes;
 }
 - (NSURL *)start:(TLStream *)source bufferSegments:(BOOL)buffer;
-- (NSURL *)audioURL;
 - (void)stop;
 - (void)clearConnections;
 - (NSString *)statistics;

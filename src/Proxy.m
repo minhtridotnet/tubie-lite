@@ -97,11 +97,6 @@ static BOOL sendText(int fd, NSString *text) {
     return [NSURL URLWithString:[prefix stringByAppendingString:file]];
 }
 
-- (NSURL *)audioURL {
-    if (!stream.audio || !stream.audioFormat) return nil;
-    return [NSURL URLWithString:[prefix stringByAppendingString:@"audio.m3u8"]];
-}
-
 - (void)clearConnections {
     [connections clear];
 }
