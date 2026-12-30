@@ -18,7 +18,7 @@ BOOL TLBackgroundEnabled(void);
 - (BOOL)isShort;
 - (NSString *)videoTitle;
 - (NSString *)videoChannel;
-- (UIImage *)videoThumbnail;
+- (UIImage *)videoArtwork;
 - (void)setCustomFullscreenActive:(BOOL)active;
 - (void)playbackEnded:(TLPlaybackOutcome)outcome;
 @end
@@ -46,7 +46,7 @@ BOOL TLBackgroundEnabled(void);
     BOOL suppressControls, checkingRotation, restoringPause;
     BOOL away, warmingAudio, audioPrimed, preparingVideo;
     BOOL interruptedMovie;
-    NSTimeInterval rotationPosition;
+    NSTimeInterval rotationPosition, handoffSeekStarted;
     NSTimeInterval lastPosition, pendingPosition, jumpOrigin, jumpTarget, lastJump;
     int jumpDirection;
     BOOL recheckedPosition;

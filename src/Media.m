@@ -223,6 +223,13 @@ double TLPlaybackTime(double sample, double previous, double pending) {
     return isfinite(previous) && previous > 0 ? previous : 0;
 }
 
+BOOL TLHandoffClockReady(double sample, double target, double elapsed) {
+    if (!isfinite(sample) || sample <= 0) return NO;
+    // The player may still report a pre-seek sample. Allow time for the seek
+    // to settle, then trust the native clock even if it snapped to a keyframe.
+    return elapsed >= 2 || (sample >= target-1 && sample <= target+elapsed+1);
+}
+
 double TLSeekTime(double position, double duration, int seconds) {
     if (!isfinite(position) || position < 0 || !isfinite(duration) || duration <= 0) return -1;
     return MAX(0.0, MIN(duration, position + seconds));

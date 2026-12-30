@@ -159,7 +159,9 @@ UIImage *TLPlaybackIcon(TLControlIcon icon) {
     static UIImage *images[TLReplayIcon+1];
     if (images[icon]) return images[icon];
     CGSize size = CGSizeMake(20, 20);
-    if ([[UIScreen mainScreen] respondsToSelector:@selector(scale)]) UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    // iPhone OS 3.2 has UIScreen.scale but lacks the iOS 4 drawing function.
+    void (*beginScaled)(CGSize, BOOL, CGFloat) = dlsym(RTLD_DEFAULT, "UIGraphicsBeginImageContextWithOptions");
+    if (beginScaled) beginScaled(size, NO, 0);
     else UIGraphicsBeginImageContext(size);
     CGContextRef context = UIGraphicsGetCurrentContext();
     CGContextSetRGBFillColor(context, 1, 1, 1, 1);
@@ -259,7 +261,7 @@ static id nowPlayingCenter(void) {
     NSString *title = [delegate videoTitle], *channel = [delegate videoChannel];
     if ([title length]) [info setObject:title forKey:MPMediaItemPropertyTitle];
     if ([channel length]) [info setObject:channel forKey:MPMediaItemPropertyArtist];
-    UIImage *image = [delegate videoThumbnail];
+    UIImage *image = [delegate videoArtwork];
     if (publishedImage != image) {
         [publishedImage release];
         publishedImage = [image retain];
@@ -377,7 +379,12 @@ static id nowPlayingCenter(void) {
 
 - (double)playbackPosition {
     if (!wantsPlayback) return TLPlaybackTime(0, lastPosition, pendingPosition);
-    if (listening && !warmingAudio) return TLPlaybackTime(listening.position, lastPosition, -1);
+    if (listening && !warmingAudio) {
+        // A temporarily unavailable AudioQueue clock reports the track's start
+        // offset. An explicit audio seek sets lastPosition to the new offset.
+        double sample = TLPlaybackTime(listening.position, lastPosition, -1);
+        return MAX(lastPosition, sample);
+    }
     return TLPlaybackTime(movie.currentPlaybackTime, lastPosition, pendingPosition);
 }
 
@@ -530,7 +537,9 @@ static id nowPlayingCenter(void) {
     TLImportantLog(@"player start video=%@ client=%@ format=%@ inline=%d", videoID, stream.client, stream.format, inlinePlayer);
     if (inlinePlayer) {
         if (!preparingVideo) wantsPlayback = !paused;
-        if (seconds > 0 && ![stream.duration isEqualToString:@"Live"]) {
+        // During a handoff the AAC clock is still advancing. Start preparing at
+        // zero and apply its final position once, after the movie becomes ready.
+        if (!preparingVideo && seconds > 0 && ![stream.duration isEqualToString:@"Live"]) {
             pendingPosition = lastPosition = seconds;
             movie.initialPlaybackTime = seconds;
             TLLog(@"Video handoff requested=%.2f paused=%d", seconds, paused);
@@ -789,14 +798,20 @@ static NSError *playbackError(NSNotification *note) {
     [delegate playbackStateChanged];
 }
 
+- (void)seekMovie:(double)seconds handoff:(BOOL)handoff {
+    pendingPosition = lastPosition = seconds;
+    // A handoff should issue a single seek, even if the HLS clock lags.
+    handoffSeekStarted = handoff ? [NSDate timeIntervalSinceReferenceDate] : 0;
+    recheckedPosition = handoff;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkPosition) object:nil];
+    movie.currentPlaybackTime = seconds;
+    [self performSelector:@selector(checkPosition) withObject:nil afterDelay:0.25];
+}
+
 - (void)seek:(double)seconds {
     if (warmingAudio && !suspended) [self releaseListening];
     if (!listening) {
-        pendingPosition = lastPosition = seconds;
-        recheckedPosition = NO;
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkPosition) object:nil];
-        movie.currentPlaybackTime = seconds;
-        [self performSelector:@selector(checkPosition) withObject:nil afterDelay:0.25];
+        [self seekMovie:seconds handoff:NO];
         return;
     }
     [listening stop];
@@ -812,6 +827,20 @@ static NSError *playbackError(NSNotification *note) {
     if (!movie || suspended || preparingVideo || pendingPosition < 0 || !ready) return;
     if (buffering || (movie.loadState & MPMovieLoadStateStalled)) return;
     double actual = movie.currentPlaybackTime;
+    if (handoffSeekStarted > 0) {
+        double elapsed = TLMillisSince(handoffSeekStarted) / 1000.0;
+        if (!TLHandoffClockReady(actual, pendingPosition, elapsed)) {
+            // Once the grace period expires, normal playback ticks or a new
+            // load notification will check for a valid clock.
+            if (elapsed >= 2) return;
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkPosition) object:nil];
+            [self performSelector:@selector(checkPosition) withObject:nil afterDelay:0.25];
+            return;
+        }
+        TLImportantLog(@"foreground movie clock target=%.2f actual=%.2f elapsed=%.2f",
+                       pendingPosition, actual, elapsed);
+        handoffSeekStarted = 0;
+    }
     if (!recheckedPosition && (!isfinite(actual) || fabs(actual-pendingPosition) > 1.0)) {
         TLLog(@"Video seek correcting target=%.2f actual=%.2f", pendingPosition, actual);
         recheckedPosition = YES;
@@ -1058,6 +1087,7 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (double)savedPosition {
+    if (listening && !warmingAudio) return [self playbackPosition];
     return TLPlaybackTime(movie.currentPlaybackTime, lastPosition, pendingPosition);
 }
 
@@ -1075,7 +1105,8 @@ static NSError *playbackError(NSNotification *note) {
     movie = nil;
     ready = buffering = recheckedPosition = NO;
     pendingPosition = -1;
-    lastPosition = 0;
+    handoffSeekStarted = 0;
+    lastPosition = preparingVideo ? seconds : 0;
     restoringPause = paused;
     started = [NSDate timeIntervalSinceReferenceDate];
     if (![self installMovie:url position:seconds paused:paused]) {
@@ -1285,13 +1316,15 @@ static NSError *playbackError(NSNotification *note) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishVideoHandoff) object:nil];
     preparingVideo = NO;
     double current = listening ? [self playbackPosition] : position;
+    double audioDuration = listening.duration;
     [self releaseListening];
     lastPosition = current;
     restoringPause = !wantsPlayback;
-    if (stream.audioList.ended && current > 0) [self seek:current];
+    if (stream.audioList.ended && current > 0) [self seekMovie:current handoff:YES];
     if (wantsPlayback) [movie play];
     else [movie pause];
-    TLImportantLog(@"foreground video handoff position=%.2f resume=%d", current, wantsPlayback);
+    TLImportantLog(@"foreground video handoff position=%.2f audioDuration=%.2f movieDuration=%.2f resume=%d",
+                   current, audioDuration, movie.duration, wantsPlayback);
     [self stateChanged:nil];
 }
 
@@ -1328,7 +1361,7 @@ static NSError *playbackError(NSNotification *note) {
     }
     position = [self playbackPosition];
     BOOL resume = wantsPlayback;
-    preparingVideo = resume && ![listening buffering];
+    preparingVideo = resume;
     if (!preparingVideo) [self releaseListening];
     TLImportantLog(@"foreground playback resume=%d position=%.2f", resume, position);
     if (preparingVideo) [self performSelector:@selector(finishVideoHandoff) withObject:nil afterDelay:5];
@@ -1387,6 +1420,7 @@ static NSError *playbackError(NSNotification *note) {
     timeLabel = nil;
     seeking = suppressControls = NO;
     pendingPosition = -1;
+    handoffSeekStarted = 0;
     jumpDirection = 0;
     delegate = nil;
 }

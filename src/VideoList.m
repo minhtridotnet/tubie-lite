@@ -1,5 +1,9 @@
 #import "YouTube.h"
 
+NSUInteger TLVideoPageLimit(BOOL pad, int system) {
+    return pad && system >= 4 ? 80 : 40;
+}
+
 NSArray *TLRecentSearches(NSArray *previous, NSString *term) {
     NSString *query = [term stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (![query length]) return previous;

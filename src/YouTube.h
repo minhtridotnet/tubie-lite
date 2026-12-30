@@ -50,6 +50,7 @@ NSString *TLVideoSubtitle(NSDictionary *video);
 NSDictionary *TLVideoDetails(TLJSON *json);
 NSArray *TLReadComments(TLJSON *json);
 NSArray *TLRecentSearches(NSArray *previous, NSString *term);
+NSUInteger TLVideoPageLimit(BOOL pad, int system);
 BOOL TLVideoID(NSString *value);
 typedef enum { TLAllVideos, TLShortsOnly, TLHomeVideos, TLLiveOnly } TLVideoFilter;
 NSArray *TLVideos(TLJSON *json, int root, TLVideoFilter filter);

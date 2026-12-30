@@ -193,6 +193,10 @@ static BOOL pad(void) {
     return UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad;
 }
 
+static NSUInteger pageLimit(void) {
+    return TLVideoPageLimit(pad(), [[UIDevice currentDevice].systemVersion intValue]);
+}
+
 static NSUncaughtExceptionHandler *previousExceptionHandler;
 
 static void logUncaughtException(NSException *exception) {
@@ -489,7 +493,7 @@ static UIImage *tabImage(NSString *title) {
 }
 
 - (void)showPage:(TLVideoPage *)batch forward:(BOOL)forward {
-    [batch withPageSize:pad() ? 80 : 40];
+    [batch withPageSize:pageLimit()];
     BOOL changingPage = currentPage != nil;
     if (forward && currentPage) {
         [previousPages addObject:currentPage];
@@ -649,7 +653,7 @@ static UIImage *tabImage(NSString *title) {
 - (void)requestList:(TLAction)action value:(NSString *)value {
     if (action == TLFeed && [value isEqualToString:@"FEwhat_to_watch"]) {
         NSArray *suggestions = TLRecommendations(library(History), [defaults() dictionaryForKey:HistoryRelated]);
-        TLHomeMix *mix = [[[TLHomeMix alloc] initWithLimit:pad() ? 80 : 40 suggestions:suggestions] autorelease];
+        TLHomeMix *mix = [[[TLHomeMix alloc] initWithLimit:pageLimit() suggestions:suggestions] autorelease];
         request = [[TLJob home:mix delegate:self] retain];
     } else request = [[TLJob start:action input:value delegate:self] retain];
 }
@@ -821,6 +825,10 @@ static UIImage *tabImage(NSString *title) {
     return smallImage ?: placeholder();
 }
 
+- (UIImage *)videoArtwork {
+    return poster.image ?: [self videoThumbnail];
+}
+
 - (void)resetLoop {
     loop = NO;
     if (!starting) [player discardCache];
@@ -930,9 +938,11 @@ static UIImage *tabImage(NSString *title) {
         [player leaveInline];
     } else if (page == Detail) [self resetPlayback];
     [self cancelThumbnails];
-    [posterJob cancel];
-    [posterJob release];
-    posterJob = nil;
+    if (!hiddenPlayback) {
+        [posterJob cancel];
+        [posterJob release];
+        posterJob = nil;
+    }
 }
 
 - (void)viewDidUnload {
@@ -1692,6 +1702,7 @@ static UITextField *searchFieldInView(UIView *view) {
                 if (poster.image.size.width <= 120) {
                     poster.image = image;
                     [player setAudioImage:image];
+                    [player publishPlayback];
                 }
             }
             [app() refreshPlayback];

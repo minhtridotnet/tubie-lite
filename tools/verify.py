@@ -16,6 +16,7 @@ def check(data):
     for i in range(2):
         cpu, subtype, offset, size, _ = struct.unpack_from(">5I", data, 8 + i*20)
         assert cpu == 12 and offset + size <= len(data)
+        assert b"_UIGraphicsBeginImageContextWithOptions\0" not in data[offset:offset+size], "iOS 4-only UIKit import"
         architectures.add(subtype & 0xffffff)
         assert struct.unpack_from("<I", data, offset)[0] == 0xfeedface
         pos = offset + 28

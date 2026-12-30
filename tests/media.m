@@ -428,6 +428,8 @@ static void checkAdvanced(void) {
             isEqualToString:@"https://example.org/abcdefghijk?q=360&x=%20"]);
     assert([[TLPosterURL(video, NO) path] hasSuffix:@"mqdefault.jpg"]);
     assert([[TLPosterURL(video, YES) path] hasSuffix:@"sddefault.jpg"]);
+    assert(TLVideoPageLimit(YES, 3) == 40 && TLVideoPageLimit(YES, 4) == 80);
+    assert(TLVideoPageLimit(NO, 3) == 40 && TLVideoPageLimit(NO, 6) == 40);
     assert(TLGridRows(40, 3) == 14 && TLGridRows(40, 4) == 10);
     assert(TLGridRows(0, 3) == 0 && TLGridRows(1, 4) == 1 && TLGridRows(5, 4) == 2);
     [settings removeObjectForKey:@"SkipFailedStreams"];
@@ -694,6 +696,11 @@ int main(void) {
     assert(TLPlaybackTime(78.1, 77.37, -1) == 78.1);
     assert(TLPlaybackTime(77.37, 77.37, 0) == 0);
     assert(TLPlaybackTime(0, 77.37, 25) == 25);
+    assert(!TLHandoffClockReady(0, 42.48, 0.25));
+    assert(!TLHandoffClockReady(1, 42.48, 0.5));
+    assert(!TLHandoffClockReady(84.96, 42.48, 0.5));
+    assert(TLHandoffClockReady(42.8, 42.48, 0.5));
+    assert(TLHandoffClockReady(40, 42.48, 2.0));
     assert(TLSeekTime(2, 60, -10) == 0 && TLSeekTime(58, 60, 10) == 60);
     assert(TLSeekTime(57, 60, 30) - 57 == 3 && TLSeekTime(2, 60, -15) - 2 == -2);
     double jump = 25;

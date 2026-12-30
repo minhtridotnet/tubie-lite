@@ -82,3 +82,4 @@ NSString *TLProxyKey(NSString *path, NSString *route);
 NSURL *TLThumbnailURL(NSString *videoID);
 double TLSeekTime(double position, double duration, int seconds);
 double TLPlaybackTime(double sample, double previous, double pending);
+BOOL TLHandoffClockReady(double sample, double target, double elapsed);
