@@ -69,6 +69,12 @@ static void checkPlayback(void) {
     assert(TLFinishOutcome(-1, NO, YES, NO, NO) == TLPlaybackError);
     assert(TLFinishOutcome(-1, NO, NO, YES, YES) == TLPlaybackError);
     assert(TLFinishOutcome(2, NO, NO, YES, NO) == TLDismissed);
+    assert(TLRecoverPausedFinish(YES, NO, TLNetworkError));
+    assert(TLRecoverPausedFinish(YES, YES, TLCompleted));
+    assert(TLRecoverPausedFinish(YES, NO, TLPlaybackError));
+    assert(!TLRecoverPausedFinish(YES, NO, TLCompleted));
+    assert(!TLRecoverPausedFinish(YES, YES, TLDismissed));
+    assert(!TLRecoverPausedFinish(NO, NO, TLNetworkError));
     NSData *header = [NSData dataWithBytes:"\0\0\0\x18" "ftypisom" length:12];
     assert(!TLMP4ProbeFailure(206, @"bytes 0-11/40000", header));
     assert(TLMP4ProbeFailure(206, @"bytes 0-1023/40000", header));

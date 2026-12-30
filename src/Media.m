@@ -326,6 +326,11 @@ TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentM
     return TLPreloadExit;
 }
 
+BOOL TLRecoverPausedFinish(BOOL pausedInBackground, BOOL suspended, TLPlaybackOutcome outcome) {
+    return pausedInBackground && outcome != TLDismissed &&
+           (suspended || outcome == TLNetworkError || outcome == TLPlaybackError);
+}
+
 static BOOL baselineAAC(NSString *codecs) {
     NSString *lower = [codecs lowercaseString];
     return [lower length] && [lower rangeOfString:@"avc1.42"].location != NSNotFound &&

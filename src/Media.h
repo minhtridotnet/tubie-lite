@@ -60,6 +60,7 @@ NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL prefer
 NSString *TLMP4ProbeFailure(int status, NSString *range, NSData *prefix);
 typedef enum { TLCompleted, TLDismissed, TLPlaybackError, TLPreloadExit, TLNetworkError, TLAudioError } TLPlaybackOutcome;
 TLPlaybackOutcome TLFinishOutcome(int reason, BOOL error, BOOL ready, BOOL sentMedia, BOOL proxyFailed);
+BOOL TLRecoverPausedFinish(BOOL pausedInBackground, BOOL suspended, TLPlaybackOutcome outcome);
 typedef enum { TLNoAudioFallback, TLOfferAudio, TLStartAudio } TLAudioFallback;
 TLAudioFallback TLChooseAudio(TLPlaybackOutcome outcome, BOOL armv6, BOOL available, BOOL automatic);
 NSArray *TLDirectAudio(TLJSON *json);

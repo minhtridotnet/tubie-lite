@@ -517,12 +517,18 @@ static id nowPlayingCenter(void) {
     [target playbackEnded:status ? TLAudioError : TLCompleted];
 }
 
+- (NSURL *)startProxy {
+    [proxy stop];
+    [proxy release];
+    proxy = [[TLProxy alloc] init];
+    BOOL legacyPlayer = ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
+    return [proxy start:stream bufferSegments:legacyPlayer];
+}
+
 - (BOOL)start:(TLStream *)source video:(NSString *)video position:(double)seconds paused:(BOOL)paused delegate:(id<TLPlayerDelegate>)target {
     [self discardCache];
     [self prepare:source video:video delegate:target];
-    proxy = [[TLProxy alloc] init];
-    BOOL legacyPlayer = ![MPMoviePlayerController instancesRespondToSelector:@selector(view)];
-    NSURL *url = [proxy start:stream bufferSegments:legacyPlayer];
+    NSURL *url = [self startProxy];
     if (url && [self installMovie:url position:seconds paused:paused]) return YES;
     [self stop];
     return NO;
@@ -638,19 +644,26 @@ static NSError *playbackError(NSNotification *note) {
     NSError *failure = playbackError(note);
     id rawError = [info objectForKey:@"error"];
     BOOL explicitError = failure || rawError != nil;
+    BOOL proxyFailed = [proxy failed];
+    TLPlaybackOutcome outcome = TLFinishOutcome(reason ? [reason intValue] : -1, explicitError,
+                                                ready, [proxy sentMedia], proxyFailed);
+    if ((outcome == TLPlaybackError || outcome == TLCompleted) && proxyFailed) outcome = TLNetworkError;
+    // A paused HLS request can fail during sleep or just after the app wakes.
+    if (TLRecoverPausedFinish(pausedInBackground, suspended, outcome)) {
+        if (suspended) interruptedMovie = YES;
+        else [self restoreMovie:lastPosition paused:!wantsPlayback];
+        return;
+    }
     if (suspended && (!reason || [reason integerValue] != MPMovieFinishReasonPlaybackEnded)) {
         [self checkBackgroundMovie];
         return;
     }
-    if (checkingRotation && !explicitError && ![proxy failed] &&
+    if (checkingRotation && !explicitError && !proxyFailed &&
         (!reason || [reason integerValue] == MPMovieFinishReasonUserExited)) {
         TLImportantLog(@"deferred unexpected finish reason=%@", reason ?: @"missing");
         return;
     }
-    TLPlaybackOutcome outcome = TLFinishOutcome(reason ? [reason intValue] : -1, explicitError,
-                                                ready, [proxy sentMedia], [proxy failed]);
-    if ((outcome == TLPlaybackError || outcome == TLCompleted) && [proxy failed]) outcome = TLNetworkError;
-    if (!reason && !explicitError && inlinePlayer && ready && ![proxy failed] &&
+    if (!reason && !explicitError && inlinePlayer && ready && !proxyFailed &&
         lastPosition > 0 && movie.playbackState == MPMoviePlaybackStateStopped)
         outcome = TLCompleted;
     if (inlinePlayer && outcome == TLPreloadExit)
@@ -695,9 +708,13 @@ static NSError *playbackError(NSNotification *note) {
         if (movie && (!listening || warmingAudio)) [self checkBackgroundMovie];
         return;
     }
+    if (pauseRequestedAt && movie.playbackState == MPMoviePlaybackStatePaused) {
+        TLImportantLog(@"movie pause confirmed elapsed=%ldms position=%.2f", TLMillisSince(pauseRequestedAt), lastPosition);
+        pauseRequestedAt = 0;
+    }
     TLLog(@"player state=%ld", movie ? (long)movie.playbackState : (long)wantsPlayback);
     if ((preparingVideo || restoringPause) && movie.playbackState == MPMoviePlaybackStatePlaying) {
-        [movie pause];
+        if (!pauseRequestedAt) [movie pause];
         return;
     }
     if (preparingVideo) return;
@@ -708,6 +725,7 @@ static NSError *playbackError(NSNotification *note) {
     }
     BOOL playing = !movie ? wantsPlayback : movie.playbackState == MPMoviePlaybackStatePlaying;
     if (playing && movie) {
+        pausedInBackground = NO;
         buffering = NO;
         if ([self usingSystemFullscreen]) wantsPlayback = YES;
         [self markReady];
@@ -783,10 +801,11 @@ static NSError *playbackError(NSNotification *note) {
     wantsPlayback = !wantsPlayback;
     restoringPause = !wantsPlayback && movie != nil;
     if (suspended) resumeInBackground = wantsPlayback;
-    TLImportantLog(@"user %@ position=%.2f", wantsPlayback ? @"play" : @"pause", lastPosition);
+    pauseRequestedAt = restoringPause && !listening ? [NSDate timeIntervalSinceReferenceDate] : 0;
     if (listening && !warmingAudio) [listening setPaused:!wantsPlayback];
     else if (wantsPlayback) [movie play];
     else [movie pause];
+    TLImportantLog(@"user %@ position=%.2f", wantsPlayback ? @"play" : @"pause", lastPosition);
     if (suspended) {
         [self publishPlayback];
         return;
@@ -1092,7 +1111,13 @@ static NSError *playbackError(NSNotification *note) {
 }
 
 - (void)restoreMovie:(double)seconds paused:(BOOL)paused {
-    NSURL *url = [[movie.contentURL retain] autorelease];
+    BOOL recoveringPause = pausedInBackground;
+    pausedInBackground = NO;
+    NSURL *url = recoveringPause ? nil : [[movie.contentURL retain] autorelease];
+    if (recoveringPause) {
+        TLImportantLog(@"recovering interrupted movie position=%.2f paused=%d", seconds, paused);
+        if (![cache reusable]) [self discardCache];
+    }
     [self cancelRotationCheck];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkPosition) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkStopped:) object:movie];
@@ -1103,13 +1128,15 @@ static NSError *playbackError(NSNotification *note) {
     [movie.view removeFromSuperview];
     [movie release];
     movie = nil;
-    ready = buffering = recheckedPosition = NO;
+    if (recoveringPause) url = [self startProxy];
+    ready = buffering = NO;
+    recheckedPosition = recoveringPause;
     pendingPosition = -1;
     handoffSeekStarted = 0;
     lastPosition = preparingVideo ? seconds : 0;
     restoringPause = paused;
     started = [NSDate timeIntervalSinceReferenceDate];
-    if (![self installMovie:url position:seconds paused:paused]) {
+    if (!url || ![self installMovie:url position:seconds paused:paused]) {
         id<TLPlayerDelegate> target = delegate;
         [self stop];
         [target playbackEnded:TLPlaybackError];
@@ -1299,9 +1326,10 @@ static NSError *playbackError(NSNotification *note) {
         [delegate setCustomFullscreenActive:NO];
     }
     wantsPlayback = resumeInBackground;
+    pausedInBackground = !wantsPlayback;
     if (!wantsPlayback) {
         [self releaseListening];
-        [movie pause];
+        if (movie.playbackState != MPMoviePlaybackStatePaused) [movie pause];
         TLImportantLog(@"background paused position=%.2f", position);
     } else {
         TLImportantLog(@"background movie state=%ld position=%.2f fallback=%d",
@@ -1347,9 +1375,17 @@ static NSError *playbackError(NSNotification *note) {
         MPMoviePlaybackState state = movie.playbackState;
         if (wantsPlayback) position = [self savedPosition];
         lastPosition = position;
+        if (pausedInBackground && !wantsPlayback && stream.expires > 0 &&
+            stream.expires <= [NSDate timeIntervalSinceReferenceDate] + 10) {
+            TLImportantLog(@"refreshing expired paused stream position=%.2f", position);
+            [delegate refreshPausedMovieAt:position];
+            return;
+        }
+        BOOL recover = pausedInBackground && (interruptedMovie || [proxy failed] ||
+                        state == MPMoviePlaybackStateInterrupted || state == MPMoviePlaybackStateStopped);
         interruptedMovie = NO;
         TLImportantLog(@"foreground movie state=%ld intent=%d position=%.2f", (long)state, wantsPlayback, position);
-        if (state == MPMoviePlaybackStateStopped && ready) {
+        if (recover || (state == MPMoviePlaybackStateStopped && ready)) {
             [self restoreMovie:position paused:!wantsPlayback];
         } else {
             if (wantsPlayback && state != MPMoviePlaybackStatePlaying) [movie play];
@@ -1387,7 +1423,8 @@ static NSError *playbackError(NSNotification *note) {
     fullscreen = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     suspended = resumeInBackground = wasFullscreen = wantsPlayback = buffering = NO;
-    checkingRotation = restoringPause = NO;
+    checkingRotation = restoringPause = pausedInBackground = NO;
+    pauseRequestedAt = 0;
     away = warmingAudio = audioPrimed = preparingVideo = interruptedMovie = NO;
     [movie stop];
     [movie release];

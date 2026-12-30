@@ -14,7 +14,7 @@
 
 static mbedtls_x509_crt roots;
 static pthread_once_t initializeTLS = PTHREAD_ONCE_INIT;
-static BOOL ready;
+static BOOL cryptoReady;
 static NSUInteger rootCount;
 static TLConnectionPool *idleConnections;
 
@@ -24,14 +24,14 @@ static void loadRoots(void) {
         TLImportantLog(@"TLS initialization failed");
         return;
     }
+    cryptoReady = YES;
     NSString *path = [[NSBundle mainBundle] pathForResource:@"cacert" ofType:@"pem"];
     NSMutableData *pem = [NSMutableData dataWithContentsOfFile:path];
     [pem appendBytes:"" length:1];
-    if (mbedtls_x509_crt_parse(&roots, [pem bytes], [pem length]) >= 0) {
+    if (pem && mbedtls_x509_crt_parse(&roots, [pem bytes], [pem length]) >= 0) {
         for (mbedtls_x509_crt *cert = &roots; cert && cert->raw.len; cert = cert->next) rootCount++;
     }
-    ready = rootCount > 0;
-    if (!ready) TLImportantLog(@"TLS trust store unavailable");
+    if (!rootCount) TLImportantLog(@"TLS trust store unavailable");
 }
 
 static NSString * const JobKey = @"TubieLite.networkJob";
@@ -103,6 +103,16 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL plain, BO
 
 @synthesize status, headers, url;
 
++ (BOOL)verifyCertificates {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"verifyTLS"];
+}
+
++ (void)setVerifyCertificates:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"verifyTLS"];
+    [self clearIdleConnections];
+    TLImportantLog(@"TLS certificate verification=%d", enabled);
+}
+
 + (NSUInteger)rootCertificateCount {
     pthread_once(&initializeTLS, loadRoots);
     return rootCount;
@@ -134,15 +144,17 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL plain, BO
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     pthread_once(&initializeTLS, loadRoots);
     BOOL plain = [[url scheme] isEqualToString:@"http"];
-    if ((!plain && (!ready || ![[url scheme] isEqualToString:@"https"])) || ![[url host] length] ||
+    verifyTLS = [TLHTTP verifyCertificates];
+    if (!plain && (!cryptoReady || (verifyTLS && !rootCount) || ![[url scheme] isEqualToString:@"https"])) return NO;
+    if (![[url host] length] ||
         [url user] || [url password] || ([url port] && [[url port] intValue] != (plain ? 80 : 443))) return NO;
     const char *host = [[url host] UTF8String];
     if (!plain) {
         if (mbedtls_ctr_drbg_seed(&random, mbedtls_entropy_func, &entropy, NULL, 0) ||
             mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                         MBEDTLS_SSL_PRESET_DEFAULT)) return NO;
-        mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_ca_chain(&config, &roots, NULL);
+        mbedtls_ssl_conf_authmode(&config, verifyTLS ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
+        if (verifyTLS) mbedtls_ssl_conf_ca_chain(&config, &roots, NULL);
         mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
         mbedtls_ssl_conf_read_timeout(&config, 15000);
         if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host)) return NO;
@@ -173,8 +185,8 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL plain, BO
         if (job.action == TLTestRepair || job.action == TLRepair)
             job.repairReport = [NSString stringWithFormat:@"TLS failed (%d), certificate flags %u", error, verify];
     }
-    TLLog(@"connect tcp=%ldms tls=%ldms code=%d verify=%u", tcp, TLMillisSince(start)-tcp,
-          error, (unsigned)mbedtls_ssl_get_verify_result(&ssl));
+    TLLog(@"connect tcp=%ldms tls=%ldms code=%d verify=%u required=%d", tcp, TLMillisSince(start)-tcp,
+          error, (unsigned)mbedtls_ssl_get_verify_result(&ssl), verifyTLS);
     return error == 0;
 }
 
@@ -317,10 +329,13 @@ static int connectTCP(mbedtls_net_context *net, const char *host, BOOL plain, BO
 }
 
 - (BOOL)canReuse {
-    return keepAlive && !remaining && cursor == available && !mbedtls_ssl_get_bytes_avail(&ssl);
+    return keepAlive && !remaining && cursor == available && !mbedtls_ssl_get_bytes_avail(&ssl) &&
+           verifyTLS == [TLHTTP verifyCertificates];
 }
 
 - (BOOL)stillOpen {
+    // Media and audio pools can outlive a change in Advanced.
+    if (verifyTLS != [TLHTTP verifyCertificates]) return NO;
     // An idle TLS socket should have no data waiting. Discard peer shutdowns and unread records.
     char byte;
     return recv(socket.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);

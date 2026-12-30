@@ -10,6 +10,7 @@ BOOL TLBackgroundEnabled(void);
 
 @protocol TLPlayerDelegate <NSObject>
 - (void)playbackReady;
+- (void)refreshPausedMovieAt:(double)seconds;
 - (void)minimizePlayback;
 - (void)playbackStateChanged;
 - (UIView *)playerHost;
@@ -45,8 +46,8 @@ BOOL TLBackgroundEnabled(void);
     BOOL inlinePlayer, seeking, fullscreen, ready, audioActive, buffering;
     BOOL suppressControls, checkingRotation, restoringPause;
     BOOL away, warmingAudio, audioPrimed, preparingVideo;
-    BOOL interruptedMovie;
-    NSTimeInterval rotationPosition, handoffSeekStarted;
+    BOOL interruptedMovie, pausedInBackground;
+    NSTimeInterval rotationPosition, handoffSeekStarted, pauseRequestedAt;
     NSTimeInterval lastPosition, pendingPosition, jumpOrigin, jumpTarget, lastJump;
     int jumpDirection;
     BOOL recheckedPosition;

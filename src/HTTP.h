@@ -17,7 +17,7 @@
     unsigned char buffer[4096];
     int cursor, available, status;
     long long remaining, chunk;
-    BOOL chunked, keepAlive, timedOut;
+    BOOL chunked, keepAlive, timedOut, verifyTLS;
     NSDictionary *headers;
     NSURL *url;
 }
@@ -32,6 +32,8 @@
 + (TLHTTP *)playlist:(NSURL *)url headers:(NSDictionary *)headers;
 + (NSData *)fetch:(NSURL *)url headers:(NSDictionary *)headers body:(NSData *)body limit:(NSUInteger)limit status:(int *)status;
 + (void)clearIdleConnections;
++ (BOOL)verifyCertificates;
++ (void)setVerifyCertificates:(BOOL)enabled;
 + (NSUInteger)rootCertificateCount;
 - (int)read:(void *)bytes length:(int)length;
 - (NSData *)dataWithLimit:(NSUInteger)limit;

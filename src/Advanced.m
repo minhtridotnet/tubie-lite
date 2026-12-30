@@ -1,12 +1,13 @@
 #import "Advanced.h"
 #import "Media.h"
+#import "HTTP.h"
 
 @protocol TLAdvancedPanel
 - (void)showPanel:(UIViewController *)panel;
 - (void)hidePanel:(UIViewController *)panel;
 @end
 
-enum { Overview, Uploads, Live, Quality, Repair, SkipFailures, MusicOnly, AudioOnly, AutoAudio };
+enum { Overview, Uploads, Live, Quality, Repair, VerifyCertificates, SkipFailures, MusicOnly, AudioOnly, AutoAudio };
 static const int heights[] = {0, 144, 240, 360, 480, 720};
 
 static NSString *label(int height) {
@@ -152,7 +153,7 @@ static NSArray *clientList(NSInteger panel) {
         return @"A fixed resolution requires an exact match.";
     }
     if (panel == Repair) return @"Used last. Enter a server URL or a direct MP4 or HLS template with %id% and optional %height%. HTTPS is preferred. HTTP is used only when entered explicitly. Clear and save to disable.";
-    return @"Music Only checks YouTube categories as results load. Audio Only skips video. Skip failed streams remembers the video, client and rendition until the next launch.";
+    return @"Keep Verify Certificates on unless the device clock or certificate bundle prevents connections. Turning it off lets other parties impersonate servers.\n\nMusic Only checks YouTube categories as results load. Audio Only skips video. Skip failed streams remembers the video, client and rendition until the next launch.";
 }
 
 static NSString *settingsKey(NSInteger row) {
@@ -162,8 +163,9 @@ static NSString *settingsKey(NSInteger row) {
     return @"SkipFailedStreams";
 }
 
-- (void)changeSkip:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:settingsKey(sender.tag)];
+- (void)changeSetting:(UISwitch *)sender {
+    if (sender.tag == VerifyCertificates) [TLHTTP setVerifyCertificates:sender.on];
+    else [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:settingsKey(sender.tag)];
     if (sender.tag == AudioOnly) [self.tableView reloadData];
 }
 
@@ -211,7 +213,7 @@ static NSString *settingsKey(NSInteger row) {
     } else {
         NSInteger row = path.row + 1;
         NSArray *titles = [NSArray arrayWithObjects:@"Normal videos", @"Live streams", @"Resolution",
-                           @"TubeRepair URL", @"Skip failed streams", @"Music Only", @"Audio Only",
+                           @"TubeRepair URL", @"Verify Certificates", @"Skip failed streams", @"Music Only", @"Audio Only",
                            @"Automatically play audio after video failure", nil];
         cell.textLabel.text = [titles objectAtIndex:path.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -219,7 +221,7 @@ static NSString *settingsKey(NSInteger row) {
         if (row == Quality) cell.detailTextLabel.text = TLResolution() ? label(TLResolution()) :
             TLQualityTier() ? @"HD \u00b7 Auto" : @"Standard \u00b7 Auto";
         if (row == Repair) cell.detailTextLabel.text = [[settings stringForKey:@"TubeRepairURL"] length] ? @"Set" : @"Off";
-        if (row >= SkipFailures) {
+        if (row >= VerifyCertificates) {
             cell.accessoryType = UITableViewCellAccessoryNone;
             if (row == AutoAudio) {
                 cell.textLabel.numberOfLines = 2;
@@ -227,12 +229,12 @@ static NSString *settingsKey(NSInteger row) {
             }
             UISwitch *toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
             toggle.tag = row;
-            toggle.on = [settings boolForKey:settingsKey(row)];
+            toggle.on = row == VerifyCertificates ? [TLHTTP verifyCertificates] : [settings boolForKey:settingsKey(row)];
             if (row == AutoAudio && [settings boolForKey:@"AudioOnly"]) {
                 toggle.enabled = NO;
                 cell.textLabel.textColor = [UIColor grayColor];
             }
-            [toggle addTarget:self action:@selector(changeSkip:) forControlEvents:UIControlEventValueChanged];
+            [toggle addTarget:self action:@selector(changeSetting:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
@@ -255,7 +257,7 @@ static NSString *settingsKey(NSInteger row) {
     } else if (panel == Repair && path.row == 2 && !test) {
         [address resignFirstResponder];
         [self testServer];
-    } else if (panel == Overview && path.row + 1 < SkipFailures) {
+    } else if (panel == Overview && path.row + 1 < VerifyCertificates) {
         TLAdvanced *next = [[[TLAdvanced alloc] init] autorelease];
         next->panel = path.row + 1;
         next.title = [table cellForRowAtIndexPath:path].textLabel.text;

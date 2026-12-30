@@ -1472,6 +1472,14 @@ static UITextField *searchFieldInView(UIView *view) {
     [app() refreshPlayback];
 }
 
+- (void)refreshPausedMovieAt:(double)seconds {
+    [player stop];
+    starting = retry = retried = NO;
+    switchTime = seconds;
+    switchPaused = playWhenReady = YES;
+    [self resolve];
+}
+
 - (void)playbackReady {
     [playSpinner stopAnimating];
     save(History, video, NO);
@@ -2441,6 +2449,7 @@ static UITextField *searchFieldInView(UIView *view) {
     [defaults() registerDefaults:[NSDictionary dictionaryWithObjectsAndKeys:
         [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval",
         [NSNumber numberWithBool:NO], @"ShowShortsInSearch",
+        [NSNumber numberWithBool:YES], @"verifyTLS",
         [NSNumber numberWithBool:[MPMoviePlayerController instancesRespondToSelector:@selector(view)]], @"CustomFullscreen",
         [NSNumber numberWithBool:pad() && TLHardwareTier() != TLStandard], @"HDPlayback",
         [NSNumber numberWithBool:TLBackgroundSupported()], @"BackgroundPlayback", nil]];
