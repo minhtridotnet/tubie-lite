@@ -23,6 +23,7 @@ typedef enum {
     NSString *continuation;
     NSSet *excludedIDs;
     int playbackFailure, quality;
+    TLPlayerAccess playerAccess;
     TLVideoTier tier;
     BOOL liveHint;
     NSString *repairTemplate, *repairReport;
@@ -30,6 +31,7 @@ typedef enum {
 @property(nonatomic,readonly) TLAction action;
 @property(nonatomic,readonly) NSString *input;
 @property(nonatomic,readonly) int playbackFailure;
+@property(nonatomic,readonly) TLPlayerAccess playerAccess;
 @property(nonatomic,copy) NSString *repairReport;
 + (TLJob *)audio:(NSString *)value live:(BOOL)live fallback:(TLStream *)fallback hlsOnly:(BOOL)hlsOnly delegate:(id<TLJobDelegate>)target;
 + (TLJob *)testRepair:(NSString *)pattern video:(NSString *)key delegate:(id<TLJobDelegate>)target;

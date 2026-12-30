@@ -42,6 +42,8 @@ NSString *TLHardwareModel(void);
 
 NSArray *TLClientOrder(NSArray *saved, BOOL live);
 BOOL TLIsLiveRecording(TLJSON *json, BOOL hint);
+typedef enum { TLAccessUnknown, TLAccessNeedsVerification, TLAccessAllowed } TLPlayerAccess;
+TLPlayerAccess TLUpdatePlayerAccess(TLPlayerAccess previous, NSString *status, BOOL hasStreams);
 int TLResolution(void);
 NSURL *TLTubeRepairURL(NSString *pattern, NSString *videoID, int height);
 enum { TLDirectMP4 = 1, TLMasterHLS = 2, TLMediaHLS = 3 };

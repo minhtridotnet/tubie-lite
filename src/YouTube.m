@@ -33,7 +33,7 @@ static NSString *escape(NSString *value) {
     return out;
 }
 
-static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile, NSString **agentOut) {
+static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile, NSString *videoID, NSString **agentOut) {
     NSString *agent = Safari, *version = @"2.20250312.04.00", *number = @"1", *device = @"", *extra = @"";
     if ([profile isEqualToString:@"VISIONOS"]) {
         version = @"1.02";
@@ -57,14 +57,15 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
     } else if ([profile isEqualToString:@"WEB_EMBEDDED_PLAYER"]) {
         version = @"2.20260708.00.00";
         number = @"56";
+        agent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)";
         extra = @",\"thirdParty\":{\"embedUrl\":\"https://github.com/minhtridotnet/tubie-ios\"}";
     }
     if (agentOut) *agentOut = agent;
     NSMutableDictionary *headers = [NSMutableDictionary dictionaryWithObjectsAndKeys:
         agent, @"User-Agent", number, @"X-YouTube-Client-Name", version, @"X-YouTube-Client-Version",
         @"https://www.youtube.com", @"Origin", @"en", @"Accept-Language", nil];
-    if ([profile hasSuffix:@"EMBEDDED_PLAYER"])
-        [headers setObject:@"https://www.youtube.com/embed/" forKey:@"Referer"];
+    if ([profile isEqualToString:@"WEB_EMBEDDED_PLAYER"] && TLVideoID(videoID))
+        [headers setObject:[@"https://www.youtube.com/embed/" stringByAppendingString:videoID] forKey:@"Referer"];
     NSString *visitorField = @"";
     @synchronized([TLJob class]) {
         if (visitor) {
@@ -79,7 +80,10 @@ static TLJSON *call(NSString *endpoint, NSString *parameters, NSString *profile,
     int code = 0;
     NSData *data = [TLHTTP fetch:url headers:headers body:[body dataUsingEncoding:NSUTF8StringEncoding]
                            limit:3*1024*1024 status:&code];
-    if (!data) TLImportantLog(@"API %@ client=%@ HTTP=%d request failed", endpoint, profile, code);
+    if (!data) {
+        TLImportantLog(@"API %@ client=%@ HTTP=%d request failed", endpoint, profile, code);
+        return nil;
+    }
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
     TLJSON *json = [TLJSON parse:data];
     TLLog(@"API %@ parsed=%d elapsed=%ldms", endpoint, json != nil, TLMillisSince(start));
@@ -125,7 +129,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 @end
 
 @implementation TLJob
-@synthesize action, input, playbackFailure, repairReport;
+@synthesize action, input, playbackFailure, playerAccess, repairReport;
 
 + (TLJob *)start:(TLAction)kind input:(NSString *)value delegate:(id<TLJobDelegate>)target {
     return [self start:kind input:value candidates:nil continuation:nil excluding:nil delegate:target live:NO];
@@ -271,7 +275,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
     for (int attempt = 0; attempt < 3 && ![self cancelled]; attempt++) {
         [visited addObject:token];
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-        TLJSON *json = call(endpoint, [@"\"continuation\":" stringByAppendingString:quote(token)], Web, NULL);
+        TLJSON *json = call(endpoint, [@"\"continuation\":" stringByAppendingString:quote(token)], Web, nil, NULL);
         int root = TLContinuationRoot(json);
         TLVideoPage *batch = root ? [TLReadVideoPage(json, root, filter, excludedIDs) retain] : nil;
         [pool drain];
@@ -305,9 +309,9 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         NSString *category = [item objectForKey:@"category"] ?: [categories objectForKey:key];
         if (!category && TLVideoID(key)) {
             NSString *params = [@"\"videoId\":" stringByAppendingString:quote(key)];
-            TLJSON *json = call(@"player", params, Web, NULL);
+            TLJSON *json = call(@"player", params, Web, nil, NULL);
             category = TLCategory(json, 1);
-            if (!category && ![self cancelled]) category = TLCategory(call(@"player", params, @"VISIONOS", NULL), 1);
+            if (!category && ![self cancelled]) category = TLCategory(call(@"player", params, @"VISIONOS", nil, NULL), 1);
             if (category) {
                 if (!categories) categories = [[NSMutableDictionary alloc] init];
                 if ([categories count] >= 256) [categories removeAllObjects];
@@ -327,7 +331,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 - (TLVideoPage *)browse:(NSString *)topic token:(NSString *)token {
     NSString *field = [token length] ? @"continuation" : @"browseId";
     NSString *params = [NSString stringWithFormat:@"\"%@\":%@", field, quote([token length] ? token : topic)];
-    TLJSON *json = call(@"browse", params, Web, NULL);
+    TLJSON *json = call(@"browse", params, Web, nil, NULL);
     if (!json) return nil;
     int root = [token length] ? TLContinuationRoot(json) : [json field:@"contents" in:1];
     TLVideoPage *batch = TLReadVideoPage(json, root, [self videoFilter], nil);
@@ -366,7 +370,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
 - (TLVideoPage *)searchTopic {
     NSString *query = TLTopicQuery(input);
     if (!query) return nil;
-    TLJSON *json = call(@"search", [@"\"query\":" stringByAppendingString:quote(query)], Web, NULL);
+    TLJSON *json = call(@"search", [@"\"query\":" stringByAppendingString:quote(query)], Web, nil, NULL);
     if (!json) return nil;
     TLVideoPage *batch = TLReadVideoPage(json, [json field:@"contents" in:1], [self videoFilter], excludedIDs);
     [batch markTopicPage:TLTopicSearch];
@@ -408,7 +412,7 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         return items;
     }
     if (action == TLSearch || action == TLShorts) {
-        TLJSON *j = call(@"search", [@"\"query\":" stringByAppendingString:quote(input)], Web, NULL);
+        TLJSON *j = call(@"search", [@"\"query\":" stringByAppendingString:quote(input)], Web, nil, NULL);
         if (!j) return nil;
         NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
         TLVideoPage *batch = TLReadVideoPage(j, [j field:@"contents" in:1], [self videoFilter], nil);
@@ -425,14 +429,14 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         return batch;
     }
     if (action == TLComments) {
-        TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, NULL);
+        TLJSON *j = call(@"next", [@"\"continuation\":" stringByAppendingString:quote(input)], Web, nil, NULL);
         if (!j) return nil;
         NSArray *comments = TLReadComments(j);
         TLLog(@"comments count=%lu", (unsigned long)[comments count]);
         return comments;
     }
     if (action == TLDetail) {
-        TLJSON *j = call(@"next", [@"\"videoId\":" stringByAppendingString:quote(input)], Web, NULL);
+        TLJSON *j = call(@"next", [@"\"videoId\":" stringByAppendingString:quote(input)], Web, nil, NULL);
         if (!j) return nil;
         NSMutableDictionary *detail = [NSMutableDictionary dictionaryWithDictionary:TLVideoDetails(j)];
         int info = [j find:@"videoSecondaryInfoRenderer" in:1];
@@ -599,13 +603,14 @@ static NSString *playlist(NSURL *url, NSString *agent, NSURL **base) {
         [visited addObject:client];
         NSAutoreleasePool *page = [[NSAutoreleasePool alloc] init];
         NSString *agent = nil;
-        TLJSON *json = call(@"player", params, client, &agent);
+        TLJSON *json = call(@"player", params, client, input, &agent);
         int streaming = [json field:@"streamingData" in:1];
         int details = [json field:@"videoDetails" in:1];
         if (TLIsLiveRecording(json, NO)) confirmedLive = YES;
         BOOL recording = confirmedLive || TLIsLiveRecording(json, order == live);
         order = recording ? live : uploads;
         NSString *status = field(json, [json field:@"playabilityStatus" in:1], @"status");
+        playerAccess = TLUpdatePlayerAccess(playerAccess, status, streaming != 0);
         NSString *hls = field(json, streaming, @"hlsManifestUrl");
         NSString *diagnostic = json ? @"skipped" : @"unavailable";
         BOOL allowMP4 = !audioOnly && action != TLRetryHLS && (!quality || quality == 360);

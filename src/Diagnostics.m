@@ -85,6 +85,12 @@ void TLWriteLogEntry(NSString *path, NSString *message) {
             if (rename(name, [backup fileSystemRepresentation]) != 0) return;
         }
         int fd = open(name, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        // Some rootful installs start without a Documents directory.
+        if (fd < 0 && errno == ENOENT) {
+            NSString *directory = [path stringByDeletingLastPathComponent];
+            if (mkdir([directory fileSystemRepresentation], 0700) == 0 || errno == EEXIST)
+                fd = open(name, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        }
         if (fd < 0) return;
         const unsigned char *data = [entry bytes];
         NSUInteger remaining = [entry length];

@@ -1722,6 +1722,8 @@ static UITextField *searchFieldInView(UIView *view) {
     if (job == playback) {
         TLAction kind = job.action;
         int failure = job.playbackFailure;
+        BOOL verificationRequired = job.playerAccess == TLAccessNeedsVerification &&
+                                    (!failure || failure == TLQualityUnavailable);
         [playback release];
         playback = nil;
         if (kind == TLRepair && !result) {
@@ -1753,13 +1755,15 @@ static UITextField *searchFieldInView(UIView *view) {
             [self layoutDetail];
             if (!prepared) {
                 unavailable = YES;
-                TLImportantLog(@"stream unavailable video=%@ reason=%s", input, failure ? TLPairResult(failure) : "no compatible rendition");
+                TLImportantLog(@"stream unavailable video=%@ reason=%s", input, verificationRequired ?
+                               "YouTube verification required" : failure ? TLPairResult(failure) : "no compatible rendition");
                 NSString *reason = failure ?
                     [NSString stringWithFormat:@"Unable to play this video (%s).", TLPairResult(failure)] :
                     @"No compatible video with sound is available. Please try again.";
                 if (audioMode) reason = @"No compatible audio is available.";
                 else if (failure == TLQualityUnavailable)
                     reason = [NSString stringWithFormat:@"%dp is unavailable for this video.", TLResolution()];
+                if (verificationRequired) reason = @"YouTube requires sign-in or playback verification.";
                 [self setFailure:reason];
                 [self updatePlayTitle];
                 playWhenReady = NO;

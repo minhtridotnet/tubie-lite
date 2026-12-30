@@ -58,6 +58,13 @@ static void checkConnections(void) {
 }
 
 static void checkPlayback(void) {
+    TLPlayerAccess access = TLUpdatePlayerAccess(TLAccessUnknown, @"LOGIN_REQUIRED", NO);
+    assert(access == TLAccessNeedsVerification);
+    assert(TLUpdatePlayerAccess(access, @"ERROR", NO) == TLAccessNeedsVerification);
+    assert(TLUpdatePlayerAccess(access, @"OK", NO) == TLAccessAllowed);
+    assert(TLUpdatePlayerAccess(TLAccessAllowed, @"LOGIN_REQUIRED", NO) == TLAccessAllowed);
+    assert(TLUpdatePlayerAccess(access, nil, YES) == TLAccessAllowed);
+    assert(TLUpdatePlayerAccess(TLAccessUnknown, @"ERROR", NO) == TLAccessUnknown);
     assert(TLFinishOutcome(0, NO, YES, YES, YES) == TLCompleted);
     assert(TLFinishOutcome(-1, NO, YES, YES, YES) == TLCompleted);
     assert(TLFinishOutcome(2, NO, YES, YES, YES) == TLDismissed);
@@ -177,9 +184,13 @@ static void checkLog(void) {
     NSException *other = [NSException exceptionWithName:NSRangeException reason:@"private text" userInfo:nil];
     assert([TLExceptionSummary(other) isEqualToString:NSRangeException]);
     NSString *name = [[NSProcessInfo processInfo] globallyUniqueString];
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    NSString *path = [directory stringByAppendingPathComponent:@"TubieLite.log"];
+    assert(![[NSFileManager defaultManager] fileExistsAtPath:directory]);
     NSString *backup = [path stringByAppendingString:@".1"];
     TLWriteLogEntry(path, @"request elapsed=32ms");
+    BOOL isDirectory = NO;
+    assert([[NSFileManager defaultManager] fileExistsAtPath:directory isDirectory:&isDirectory] && isDirectory);
     TLWriteLogEntry(path, @"https://example.org/media?sig=private");
     TLWriteLogEntry(path, @"visitorData=private");
     TLWriteLogEntry(path, @"proxy token=private");
@@ -231,6 +242,7 @@ static void checkLog(void) {
     assert(TLClearLogs(path) && TLClearLogs(path));
     assert(![[NSFileManager defaultManager] fileExistsAtPath:path]);
     assert(![[NSFileManager defaultManager] fileExistsAtPath:backup]);
+    assert([[NSFileManager defaultManager] removeItemAtPath:directory error:NULL]);
     [defaults removeObjectForKey:@"LogLevel"];
 }
 

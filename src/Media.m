@@ -42,6 +42,14 @@ NSArray *TLClientOrder(NSArray *saved, BOOL live) {
     return order;
 }
 
+TLPlayerAccess TLUpdatePlayerAccess(TLPlayerAccess previous, NSString *status, BOOL hasStreams) {
+    // Any playable response takes precedence over a different client's login prompt.
+    if (hasStreams || [status isEqualToString:@"OK"]) return TLAccessAllowed;
+    if (previous == TLAccessUnknown && [status isEqualToString:@"LOGIN_REQUIRED"])
+        return TLAccessNeedsVerification;
+    return previous;
+}
+
 BOOL TLIsLiveRecording(TLJSON *json, BOOL hint) {
     int details = [json field:@"videoDetails" in:1];
     int micro = [json field:@"playerMicroformatRenderer" in:[json field:@"microformat" in:1]];
