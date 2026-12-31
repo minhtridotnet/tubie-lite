@@ -14,7 +14,8 @@ enum {
     TLNoMap = -9, TLNoVideo = -10, TLNoAudio = -11, TLBadProfile = -12,
     TLNoTimestamp = -13, TLNoClock = -14, TLVideoHTTP = -15, TLAudioHTTP = -16,
     TLBadPlaylist = -17, TLEncrypted = -18, TLNoCombinedAudio = -19, TLStorageFailed = -20,
-    TLNoParameters = -21, TLQualityUnavailable = -22, TLBadMP4 = -23
+    TLNoParameters = -21, TLQualityUnavailable = -22, TLBadMP4 = -23,
+    TLFilteredProfile = -24, TLUnverifiedProfile = -25
 };
 
 int TLProbeVideo(TLReadBytes readBytes, void *video, int64_t *time, int requireAudio);

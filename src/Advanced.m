@@ -7,7 +7,7 @@
 - (void)hidePanel:(UIViewController *)panel;
 @end
 
-enum { Overview, Uploads, Live, Quality, Repair, VerifyCertificates, SkipFailures, MusicOnly, AudioOnly, AutoAudio };
+enum { Overview, Uploads, Live, Quality, Repair, PreferRepair, VerifyCertificates, SkipFailures, MusicOnly, AudioOnly, BaselineOnly, AutoAudio };
 static const int heights[] = {0, 144, 240, 360, 480, 720};
 
 static NSString *label(int height) {
@@ -143,20 +143,26 @@ static NSArray *clientList(NSInteger panel) {
 }
 
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
-    return panel == Overview && path.row+1 == AutoAudio ? 60 : 44;
+    return panel == Overview && (path.row+1 == AutoAudio || path.row+1 == BaselineOnly) ? 60 : 44;
 }
 
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    if (clients && panel == Uploads)
+        return @"Drag to change the order. Prefer TubeRepair tries the configured server first without changing this list.";
     if (clients) return @"Drag to change the order. The first client has priority.";
     if (panel == Quality) {
         if (TLHardwareTier() && section == 0) return @"HD supports up to 30 fps.";
         return @"A fixed resolution requires an exact match.";
     }
-    if (panel == Repair) return @"Used last. Enter a server URL or a direct MP4 or HLS template with %id% and optional %height%. HTTPS is preferred. HTTP is used only when entered explicitly. Clear and save to disable.";
-    return @"Keep Verify Certificates on unless the device clock or certificate bundle prevents connections. Turning it off lets other parties impersonate servers.\n\nMusic Only checks YouTube categories as results load. Audio Only skips video. Skip failed streams remembers the video, client and rendition until the next launch.";
+    if (panel == Repair) return @"Used for normal videos. Enter a server URL or a direct MP4 or HLS template with %id% and optional %height%. HTTPS is preferred. HTTP is used only when entered explicitly. Clear and save to disable.";
+    NSString *help = @"Keep Verify Certificates on unless the device clock or certificate bundle prevents connections. Turning it off lets other parties impersonate servers.\n\nMusic Only checks YouTube categories as results load. Audio Only skips video. Skip failed streams remembers the video, client and rendition until the next launch.";
+    if (TLArmv6()) return [@"Skip Main and High Profiles requires H.264 Baseline for all video sources. Audio Only remains available.\n\n" stringByAppendingString:help];
+    return help;
 }
 
 static NSString *settingsKey(NSInteger row) {
+    if (row == PreferRepair) return @"PreferTubeRepair";
+    if (row == BaselineOnly) return @"BaselineOnly";
     if (row == AutoAudio) return @"AutoAudio";
     if (row == AudioOnly) return @"AudioOnly";
     if (row == MusicOnly) return @"MusicOnly";
@@ -213,7 +219,8 @@ static NSString *settingsKey(NSInteger row) {
     } else {
         NSInteger row = path.row + 1;
         NSArray *titles = [NSArray arrayWithObjects:@"Normal videos", @"Live streams", @"Resolution",
-                           @"TubeRepair URL", @"Verify Certificates", @"Skip failed streams", @"Music Only", @"Audio Only",
+                           @"TubeRepair URL", @"Prefer TubeRepair", @"Verify Certificates", @"Skip failed streams",
+                           @"Music Only", @"Audio Only", @"Skip Main and High Profiles",
                            @"Automatically play audio after video failure", nil];
         cell.textLabel.text = [titles objectAtIndex:path.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -221,9 +228,9 @@ static NSString *settingsKey(NSInteger row) {
         if (row == Quality) cell.detailTextLabel.text = TLResolution() ? label(TLResolution()) :
             TLQualityTier() ? @"HD \u00b7 Auto" : @"Standard \u00b7 Auto";
         if (row == Repair) cell.detailTextLabel.text = [[settings stringForKey:@"TubeRepairURL"] length] ? @"Set" : @"Off";
-        if (row >= VerifyCertificates) {
+        if (row >= PreferRepair) {
             cell.accessoryType = UITableViewCellAccessoryNone;
-            if (row == AutoAudio) {
+            if (row == AutoAudio || row == BaselineOnly || row == PreferRepair) {
                 cell.textLabel.numberOfLines = 2;
                 cell.textLabel.font = [UIFont boldSystemFontOfSize:15];
             }
@@ -257,7 +264,7 @@ static NSString *settingsKey(NSInteger row) {
     } else if (panel == Repair && path.row == 2 && !test) {
         [address resignFirstResponder];
         [self testServer];
-    } else if (panel == Overview && path.row + 1 < VerifyCertificates) {
+    } else if (panel == Overview && path.row + 1 < PreferRepair) {
         TLAdvanced *next = [[[TLAdvanced alloc] init] autorelease];
         next->panel = path.row + 1;
         next.title = [table cellForRowAtIndexPath:path].textLabel.text;

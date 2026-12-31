@@ -128,7 +128,8 @@ static NSArray *destinations(void) {
     UIView *shade;
     UILabel *failureLabel;
     NSString *failureText;
-    BOOL musicOnly, modeOverride, switchPaused, repairTried;
+    BOOL musicOnly, modeOverride, switchPaused, deviceRetried;
+    TLVideoRoute route;
     double switchTime;
     UIActivityIndicatorView *spinner, *playSpinner;
     UILabel *message;
@@ -421,6 +422,7 @@ static UIImage *tabImage(NSString *title) {
         self.hidesBottomBarWhenPushed = YES;
         smallImage = [image retain];
         video = [item mutableCopy];
+        route.kind = TLVideoType(video);
         firstAppearance = YES;
         audioMode = [defaults() boolForKey:@"AudioOnly"];
     }
@@ -883,6 +885,10 @@ static UIImage *tabImage(NSString *title) {
             hiddenPlayback = NO;
             if (replay && !loop) [app() endPage:self];
             [[self listTable] setContentOffset:CGPointZero animated:NO];
+        }
+        if (!starting && !audioMode && prepared && ![prepared.videoSettings isEqual:TLVideoSettings()]) {
+            [prepared release];
+            prepared = nil;
         }
         if (!playback && !prepared && !starting && !unavailable && !replay) [self resolve];
     }
@@ -1411,7 +1417,7 @@ static UITextField *searchFieldInView(UIView *view) {
     [app() activatePage:self];
     replayButton.hidden = YES;
     if (!replay && !modeOverride && !unavailable) audioMode = [defaults() boolForKey:@"AudioOnly"];
-    repairTried = [prepared.client isEqualToString:@"TubeRepair"];
+    deviceRetried = NO;
     replay = NO;
     retry = retried = NO;
     if (unavailable) {
@@ -1420,7 +1426,8 @@ static UITextField *searchFieldInView(UIView *view) {
         prepared = nil;
     }
     offerAudio = NO;
-    if (!audioMode && prepared && (prepared.requestedHeight != TLResolution() || prepared.tier != TLQualityTier())) {
+    if (!audioMode && prepared && (prepared.requestedHeight != TLResolution() || prepared.tier != TLQualityTier() ||
+                                   ![prepared.videoSettings isEqual:TLVideoSettings()])) {
         [prepared release];
         prepared = nil;
     }
@@ -1434,11 +1441,12 @@ static UITextField *searchFieldInView(UIView *view) {
     if (playback) return;
     unavailable = NO;
     audioButton.hidden = YES;
-    BOOL live = [[video objectForKey:@"duration"] isEqualToString:@"Live"];
+    if (!retry && !deviceRetried) route.repairTried = route.repairFirst = NO;
+    BOOL live = route.kind == TLVideoLive;
     shade.hidden = YES;
     if (audioMode) playback = [[TLJob audio:input live:live fallback:(audioRetried ? nil : videoBackup)
         hlsOnly:prepared.directAudio delegate:self] retain];
-    else playback = [[TLJob play:input live:live retry:retry candidates:retry ? prepared.alternatives : nil delegate:self] retain];
+    else playback = [[TLJob play:input route:route retry:retry candidates:retry ? prepared.alternatives : nil delegate:self] retain];
     [prepared release];
     prepared = nil;
     play.hidden = replayButton.hidden = YES;
@@ -1474,7 +1482,7 @@ static UITextField *searchFieldInView(UIView *view) {
 
 - (void)refreshPausedMovieAt:(double)seconds {
     [player stop];
-    starting = retry = retried = NO;
+    starting = retry = retried = deviceRetried = NO;
     switchTime = seconds;
     switchPaused = playWhenReady = YES;
     [self resolve];
@@ -1517,7 +1525,8 @@ static UITextField *searchFieldInView(UIView *view) {
             prepared = [videoBackup retain];
             reusedAudio = YES;
             TLImportantLog(@"Switching to existing AAC position=%.2f", switchTime);
-        } else if (!audioMode && videoBackup.requestedHeight == TLResolution() && videoBackup.tier == TLQualityTier()) {
+        } else if (!audioMode && videoBackup.requestedHeight == TLResolution() && videoBackup.tier == TLQualityTier() &&
+                   [videoBackup.videoSettings isEqual:TLVideoSettings()]) {
             prepared = [videoBackup retain];
         }
     }
@@ -1570,22 +1579,31 @@ static UITextField *searchFieldInView(UIView *view) {
     replay = outcome == TLCompleted;
     unavailable = failed || ambiguous || outcome == TLNetworkError || outcome == TLAudioError;
     BOOL repair = [prepared.client isEqualToString:@"TubeRepair"];
-    BOOL hasRepair = !repair && [[defaults() stringForKey:@"TubeRepairURL"] length];
-    if (TLTryRepair(outcome, TLArmv6(), repairTried, hasRepair) && visible && ![app() backgrounded]) {
-        repairTried = YES;
+    BOOL hasRepair = TLCanUseRepair(route) && [[defaults() stringForKey:@"TubeRepairURL"] length];
+    if (repair && !audioMode && TLRetryOnDevice(route, outcome, deviceRetried) &&
+        (visible || hiddenPlayback) && ![app() backgrounded]) {
+        deviceRetried = YES;
+        retry = NO;
         playWhenReady = YES;
-        playback = [[TLJob start:TLRepair input:input delegate:self] retain];
+        TLImportantLog(@"TubeRepair playback failed, trying on-device clients");
+        [self resolve];
+        return;
+    }
+    if (TLTryRepair(outcome, TLArmv6(), route.repairTried, hasRepair) && visible && ![app() backgrounded]) {
+        playWhenReady = YES;
+        playback = [[TLJob repair:input route:route delegate:self] retain];
         [playSpinner startAnimating];
         return;
     }
-    TLAudioFallback fallback = TLChooseAudio(outcome, TLArmv6(), prepared.videoList || videoBackup.videoList,
-                                             [defaults() boolForKey:@"AutoAudio"]);
+    BOOL audioAvailable = !audioMode && (prepared.videoList || videoBackup.videoList || repair || deviceRetried);
+    TLAudioFallback fallback = TLChooseAudio(outcome, TLArmv6(), audioAvailable, [defaults() boolForKey:@"AutoAudio"]);
+    if (deviceRetried && TLArmv6() && !audioMode && outcome == TLNetworkError) fallback = TLOfferAudio;
     offerAudio = fallback != TLNoAudioFallback;
     if (fallback == TLStartAudio && visible && ![app() backgrounded]) {
         [self startAudio];
         return;
     }
-    if (failed && !TLArmv6() && visible && ![app() backgrounded] &&
+    if (failed && !deviceRetried && !TLArmv6() && visible && ![app() backgrounded] &&
         ((!retried && ([prepared.alternatives count] || (!retry && !repair))) || hasRepair)) {
         if (retried || (retry && ![prepared.alternatives count])) prepared.alternatives = [NSArray array];
         retried = retry = YES;
@@ -1722,11 +1740,15 @@ static UITextField *searchFieldInView(UIView *view) {
     if (job == playback) {
         TLAction kind = job.action;
         int failure = job.playbackFailure;
+        BOOL filtered = job.profileRejected && !audioMode;
+        if (!audioMode) route = job.route;
+        else if (job.route.kind == TLVideoLive) route.kind = TLVideoLive;
+        if (route.kind == TLVideoLive) [video setObject:[NSNumber numberWithBool:YES] forKey:@"recording"];
         BOOL verificationRequired = job.playerAccess == TLAccessNeedsVerification &&
                                     (!failure || failure == TLQualityUnavailable);
         [playback release];
         playback = nil;
-        if (kind == TLRepair && !result) {
+        if (kind == TLRepair && !result && !filtered) {
             starting = YES;
             playWhenReady = NO;
             [self playbackEnded:TLPlaybackError];
@@ -1739,7 +1761,11 @@ static UITextField *searchFieldInView(UIView *view) {
         [prepared release];
         prepared = [result retain];
         if (prepared) {
-            if ([prepared.client isEqualToString:@"TubeRepair"]) repairTried = YES;
+            if (!audioMode && ![prepared.videoSettings isEqual:TLVideoSettings()]) {
+                retry = deviceRetried = NO;
+                [self resolve];
+                return;
+            }
             TLImportantLog(@"stream selected video=%@ client=%@ format=%@", input, prepared.client, prepared.format);
             if ([prepared.duration length]) {
                 [video setObject:prepared.duration forKey:@"duration"];
@@ -1764,6 +1790,13 @@ static UITextField *searchFieldInView(UIView *view) {
                 else if (failure == TLQualityUnavailable)
                     reason = [NSString stringWithFormat:@"%dp is unavailable for this video.", TLResolution()];
                 if (verificationRequired) reason = @"YouTube requires sign-in or playback verification.";
+                if (filtered) reason = failure == TLUnverifiedProfile ?
+                    @"Baseline profile could not be verified." : @"Main and High profiles are disabled.";
+                offerAudio = TLArmv6() && (filtered || deviceRetried) && !audioMode;
+                if (offerAudio && visible && ![app() backgrounded] && [defaults() boolForKey:@"AutoAudio"]) {
+                    [self startAudio];
+                    return;
+                }
                 [self setFailure:reason];
                 [self updatePlayTitle];
                 playWhenReady = NO;
@@ -2454,6 +2487,7 @@ static UITextField *searchFieldInView(UIView *view) {
         [NSNumber numberWithBool:YES], @"Autoplay", [NSNumber numberWithInt:10], @"SkipInterval",
         [NSNumber numberWithBool:NO], @"ShowShortsInSearch",
         [NSNumber numberWithBool:YES], @"verifyTLS",
+        [NSNumber numberWithBool:TLDefaultPreferRepair(TLArmv6(), [UIDevice currentDevice].systemVersion)], @"PreferTubeRepair",
         [NSNumber numberWithBool:[MPMoviePlayerController instancesRespondToSelector:@selector(view)]], @"CustomFullscreen",
         [NSNumber numberWithBool:pad() && TLHardwareTier() != TLStandard], @"HDPlayback",
         [NSNumber numberWithBool:TLBackgroundSupported()], @"BackgroundPlayback", nil]];

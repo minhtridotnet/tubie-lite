@@ -13,7 +13,7 @@ typedef struct {
     int clockPID, hasClock;
     unsigned char clockPacket[Packet];
     int64_t time, decodeTime, lastClock;
-    int hasDTS, generatedClock, allowHigh;
+    int hasDTS, generatedClock, allowHigh, rejectedProfile;
     unsigned rate, remainder, frames;
     TLContinuity *diagnostic;
 } Track;
@@ -40,6 +40,8 @@ const char *TLPairResult(int result) {
         case TLNoVideo: return "missing H.264 video track";
         case TLNoAudio: return "missing AAC audio track";
         case TLBadProfile: return "unsupported H.264 profile";
+        case TLFilteredProfile: return "Main or High profile skipped";
+        case TLUnverifiedProfile: return "Baseline profile could not be verified";
         case TLNoTimestamp: return "missing or invalid presentation timestamp";
         case TLNoClock: return "missing MPEG-TS program clock";
         case TLVideoHTTP: return "video request failed";
@@ -342,7 +344,10 @@ static int nextPacket(Track *track) {
         } else if (track->outputPID == VideoPID) {
             for (int i = start; i+4 < Packet; i++) {
                 if (!p[i] && !p[i+1] && p[i+2] == 1 && (p[i+3] & 31) == 7 &&
-                    p[i+4] != 66 && p[i+4] != 77 && !(track->allowHigh && p[i+4] == 100)) return TLBadProfile;
+                    p[i+4] != 66 && p[i+4] != 77 && !(track->allowHigh && p[i+4] == 100)) {
+                    track->rejectedProfile = p[i+4];
+                    return TLBadProfile;
+                }
             }
         }
         return 1;
@@ -625,6 +630,7 @@ int TLProbeVideoProfile(TLReadBytes readBytes, void *video, int64_t *time, int r
                         int *clockPID, const char **clockSource, TLVideoInfo *info) {
     Track track = {.read=readBytes, .input=video, .outputPID=VideoPID, .allowHigh=info && info->allowHigh};
     int result = prepareVideo(&track, requireAudio);
+    if (info && result == TLBadProfile) info->profile = track.rejectedProfile;
     if (result > 0) {
         *time = track.time;
         if (clockPID) *clockPID = track.clockPID;

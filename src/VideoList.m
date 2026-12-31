@@ -221,7 +221,9 @@ static void videos(TLJSON *j, int node, NSMutableArray *items, NSMutableSet *see
             NSString *channel = [j string:[j find:@"browseId" in:byline]] ?: @"";
             [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:videoID, @"id", name, @"title",
                 [j text:byline], @"author", channel, @"channel", duration ?: @"", @"duration",
-                [NSNumber numberWithBool:marked || filter == TLShortsOnly], @"short", TLCategory(j, node), @"category", nil]];
+                [NSNumber numberWithBool:marked || filter == TLShortsOnly], @"short",
+                [NSNumber numberWithBool:[[j string:[j field:@"isLiveContent" in:node]] boolValue] ||
+                    [j field:@"liveBroadcastDetails" in:node] != 0], @"recording", TLCategory(j, node), @"category", nil]];
             [seen addObject:videoID];
             return;
         }

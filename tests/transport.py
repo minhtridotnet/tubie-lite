@@ -207,8 +207,8 @@ def check_profiles(transport, video, directory):
     # High Profile, 8-bit 4:2:0, 1280x720 with fixed 30 fps VUI timing.
     high = bytes.fromhex("6764001face805005ba10000030001000003003c84")
     picture = stream(first.replace(sps, high), len(pes)+8)
-    probe(picture, -12, legacy=0)
-    probe(picture, -12, legacy=1, allow_high=1)
+    assert probe(picture, -12, legacy=0).profile == 100
+    assert probe(picture, -12, legacy=1, allow_high=1).profile == 100
     info = probe(picture, 1, legacy=0, allow_high=1)
     assert (info.profile, info.width, info.height, info.fps) == (100, 1280, 720, 30)
     fast = high.replace(b"\x3c\x84", b"\x78\x84")

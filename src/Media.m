@@ -7,12 +7,13 @@
 #include <sys/sysctl.h>
 
 @implementation TLStream
-@synthesize tier;
+@synthesize tier, baselineOnly, videoSettings, profile;
 @synthesize url, audio, client, agent, format, variant, duration, expires, seconds, directAudio;
 @synthesize legacy, needsTrackProbe, backgroundAudio, audioFormat, height, codecs, frameRate;
 @synthesize alternatives, videoList, audioList;
 @synthesize inspect, strictProfile, suspect, bandwidth, resolution, rendition, requestedHeight;
 - (void)dealloc {
+    [videoSettings release];
     [url release];
     [audio release];
     [client release];
@@ -33,13 +34,62 @@
 NSArray *TLClientOrder(NSArray *saved, BOOL live) {
     NSArray *standard = live ?
         [NSArray arrayWithObjects:@"ANDROID", @"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", @"IOS", nil] :
-        [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", @"IOS", @"ANDROID", nil];
+        [NSArray arrayWithObjects:@"VISIONOS", @"IOS_PRODUCER", @"WEB_EMBEDDED_PLAYER", @"IOS", @"ANDROID", @"TubeRepair", nil];
     NSMutableArray *order = [NSMutableArray array];
     for (id name in saved)
         if ([standard containsObject:name] && ![order containsObject:name]) [order addObject:name];
     for (NSString *name in standard)
         if (![order containsObject:name]) [order addObject:name];
     return order;
+}
+
+NSArray *TLPlaybackOrder(NSArray *saved, BOOL live, BOOL configured, BOOL preferRepair) {
+    NSMutableArray *order = [NSMutableArray arrayWithArray:TLClientOrder(saved, live)];
+    if (!configured || preferRepair) [order removeObject:@"TubeRepair"];
+    if (configured && preferRepair && !live) [order insertObject:@"TubeRepair" atIndex:0];
+    return order;
+}
+
+BOOL TLDefaultPreferRepair(BOOL armv6, NSString *version) {
+    if (!armv6) return NO;
+    NSArray *parts = [version componentsSeparatedByString:@"."];
+    int major = [version intValue];
+    if (major == 3) return YES;
+    if (major != 4) return NO;
+    int minor = [parts count] > 1 ? [[parts objectAtIndex:1] intValue] : 0;
+    int patch = [parts count] > 2 ? [[parts objectAtIndex:2] intValue] : 0;
+    return minor < 2 || (minor == 2 && patch <= 1);
+}
+
+BOOL TLBaselineOnly(void) {
+    return TLArmv6() && [[NSUserDefaults standardUserDefaults] boolForKey:@"BaselineOnly"];
+}
+
+NSDictionary *TLVideoSettings(void) {
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    NSString *server = [settings stringForKey:@"TubeRepairURL"] ?: @"";
+    NSArray *uploads = TLPlaybackOrder([settings arrayForKey:@"UploadClients"], NO, [server length] > 0,
+                                      [settings boolForKey:@"PreferTubeRepair"]);
+    NSArray *live = TLClientOrder([settings arrayForKey:@"LiveClients"], YES);
+    return [NSDictionary dictionaryWithObjectsAndKeys:uploads, @"uploads", live, @"live", server, @"server",
+            [NSNumber numberWithBool:TLBaselineOnly()], @"baseline", nil];
+}
+
+TLVideoKind TLVideoType(NSDictionary *video) {
+    NSString *duration = [video objectForKey:@"duration"];
+    if ([duration isEqualToString:@"Live"] || [[video objectForKey:@"recording"] boolValue]) return TLVideoLive;
+    return [duration length] && [duration rangeOfString:@":"].location != NSNotFound ? TLVideoUpload : TLVideoUnknown;
+}
+
+TLVideoKind TLUpdateVideoType(TLVideoKind kind, TLJSON *json) {
+    if (kind == TLVideoLive || TLIsLiveRecording(json, NO)) return TLVideoLive;
+    int details = [json field:@"videoDetails" in:1];
+    if ([[json string:[json field:@"lengthSeconds" in:details]] intValue] > 0) return TLVideoUpload;
+    return kind;
+}
+
+BOOL TLCanUseRepair(TLVideoRoute route) {
+    return route.kind == TLVideoUpload && !route.repairTried;
 }
 
 TLPlayerAccess TLUpdatePlayerAccess(TLPlayerAccess previous, NSString *status, BOOL hasStreams) {
@@ -191,10 +241,34 @@ void TLRejectStream(NSString *videoID, TLStream *stream, int reason) {
     }
 }
 
+NSString *TLProfileName(int profile) {
+    if (profile == 66) return @"Baseline";
+    if (profile == 77) return @"Main";
+    if (profile == 100) return @"High";
+    return profile ? [NSString stringWithFormat:@"%d", profile] : @"Unknown";
+}
+
+static int declaredProfile(NSString *codecs) {
+    for (NSString *part in [[codecs lowercaseString] componentsSeparatedByString:@","]) {
+        NSString *codec = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([codec hasPrefix:@"avc1.42"]) return 66;
+        if ([codec hasPrefix:@"avc1.4d"]) return 77;
+        if ([codec hasPrefix:@"avc1.64"]) return 100;
+    }
+    return 0;
+}
+
 int TLApplyVideoInfo(TLStream *stream, TLVideoInfo *info, int status) {
     TLLog(@"H264 client=%@ profile_idc=%d constraints=0x%02x level_idc=%d size=%dx%d CABAC=%d weighted_pred_flag=%d weighted_bipred_idc=%d groups=%d interlaced=%d",
           stream.client, info->profile, info->flags, info->level, info->width, info->height,
           info->cabac, info->weightedPred, info->weightedBipred, info->groups, info->interlaced);
+    stream.profile = info->profile;
+    if (!stream.profile && status == TLNoParameters) stream.profile = declaredProfile(stream.codecs);
+    if (stream.baselineOnly && (status > 0 || status == TLBadProfile || status == TLNoParameters)) {
+        if (!stream.profile) return TLUnverifiedProfile;
+        if (stream.profile == 77 || stream.profile == 100) return TLFilteredProfile;
+        if (stream.profile != 66) return TLBadProfile;
+    }
     // A missing SPS/PPS in a bounded TS sample is inconclusive, especially for a live window.
     if (stream.strictProfile && ((stream.variant && status == TLNoParameters) ||
         (status == TLBadProfile && (info->profile == 66 || info->profile == 77)))) {
@@ -263,6 +337,11 @@ static int audioRank(NSString *name, BOOL original, BOOL standard) {
     if (original || [label rangeOfString:@"original"].location != NSNotFound ||
         [label rangeOfString:@"g\u1ed1c"].location != NSNotFound) return 3;
     return standard ? 2 : 1;
+}
+
+BOOL TLRetryOnDevice(TLVideoRoute route, TLPlaybackOutcome outcome, BOOL alreadyRetried) {
+    return route.repairFirst && route.repairTried && !alreadyRetried &&
+           (outcome == TLPlaybackError || outcome == TLNetworkError);
 }
 
 BOOL TLTryRepair(TLPlaybackOutcome outcome, BOOL armv6, BOOL tried, BOOL configured) {
@@ -350,6 +429,10 @@ NSArray *TLProgressiveCandidates(TLJSON *json, NSString **diagnostic) {
 }
 
 NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL preferBaseline) {
+    return TLProgressiveWithCodecs(json, diagnostic, preferBaseline, nil);
+}
+
+NSArray *TLProgressiveWithCodecs(TLJSON *json, NSString **diagnostic, BOOL preferBaseline, NSMutableDictionary *metadata) {
     int data = [json field:@"streamingData" in:1];
     int formats = [json field:@"formats" in:data];
     NSMutableArray *urls = [NSMutableArray array], *ranks = [NSMutableArray array];
@@ -365,7 +448,8 @@ NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL prefer
         if (![mime hasPrefix:@"video/mp4;"] || marker.location == NSNotFound) continue;
         NSString *codecs = [[mime substringFromIndex:NSMaxRange(marker)] stringByTrimmingCharactersInSet:
                             [NSCharacterSet characterSetWithCharactersInString:@"\" "]];
-        if (!compatible(codecs, NO, TLStandard)) continue;
+        // Inspect High candidates under the filter so the probe can report their profile.
+        if (!compatible(codecs, NO, metadata ? TLHighHD : TLStandard)) continue;
         int width = [[json string:[json field:@"width" in:f]] intValue];
         int height = [[json string:[json field:@"height" in:f]] intValue];
         reason = @"unsupported dimensions or frame rate";
@@ -384,6 +468,7 @@ NSArray *TLProgressiveForDevice(TLJSON *json, NSString **diagnostic, BOOL prefer
         if (![link hasPrefix:@"https://"]) continue;
         NSURL *url = [NSURL URLWithString:link];
         if (![url host] || [url user]) continue;
+        [metadata setObject:codecs forKey:url];
         NSUInteger index = 0;
         while (index < [ranks count] && [[ranks objectAtIndex:index] intValue] >= rank) index++;
         [urls insertObject:url atIndex:index];
@@ -437,7 +522,8 @@ static NSURL *resolve(NSString *path, NSURL *base) {
     return TLRepairRedirect(base, url) ? url : nil;
 }
 
-static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL audioOnly, TLVideoTier tier) {
+static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL audioOnly, TLVideoTier tier, BOOL baselineOnly) {
+    TLVideoTier codecTier = baselineOnly ? TLHighHD : tier;
     NSMutableArray *variants = [NSMutableArray array];
     NSMutableDictionary *audio = [NSMutableDictionary dictionary];
     NSMutableDictionary *ranks = [NSMutableDictionary dictionary];
@@ -475,10 +561,10 @@ static NSArray *parseVariants(NSString *master, NSURL *base, BOOL legacy, BOOL a
         TLLog(@"#EXT-X-STREAM-INF:BANDWIDTH=%@,RESOLUTION=%@,CODECS=\"%@\"", bandwidth ?: @"missing",
               resolution ?: @"missing", codecs ?: @"missing");
         if (group && ![ranks objectForKey:group]) continue;
-        BOOL probe = legacy && !sound && !compatible(codecs, NO, tier);
+        BOOL probe = legacy && !sound && !compatible(codecs, NO, codecTier);
         BOOL separate = audioOnly && sound;
         if (!separate && [dimensions count] != 2) continue;
-        if (!separate && !compatible(codecs, sound != nil || probe, tier) && !(legacy && ![codecs length])) continue;
+        if (!separate && !compatible(codecs, sound != nil || probe, codecTier) && !(legacy && ![codecs length])) continue;
         if ([resolution rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789x"] invertedSet]].location != NSNotFound) continue;
         int width = separate ? 0 : [[dimensions objectAtIndex:0] intValue];
         int rows = separate ? 0 : [[dimensions objectAtIndex:1] intValue];
@@ -523,11 +609,15 @@ NSArray *TLVariants(NSString *master, NSURL *base, BOOL legacy) {
 }
 
 NSArray *TLVariantsForTier(NSString *master, NSURL *base, BOOL legacy, TLVideoTier tier) {
-    return parseVariants(master, base, legacy, NO, tier);
+    return TLVariantsForProbe(master, base, legacy, tier, NO);
+}
+
+NSArray *TLVariantsForProbe(NSString *master, NSURL *base, BOOL legacy, TLVideoTier tier, BOOL baselineOnly) {
+    return parseVariants(master, base, legacy, NO, tier, baselineOnly);
 }
 
 NSArray *TLAudioVariants(NSString *master, NSURL *base) {
-    return parseVariants(master, base, YES, YES, TLStandard);
+    return parseVariants(master, base, YES, YES, TLStandard, NO);
 }
 
 NSArray *TLPreferBaseline(NSArray *variants) {

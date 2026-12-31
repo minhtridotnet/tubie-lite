@@ -377,7 +377,38 @@ static void checkPages(void) {
 
 static void checkAdvanced(void) {
     NSArray *uploads = TLClientOrder(nil, NO), *live = TLClientOrder(nil, YES);
-    assert([uploads count] == 5 && [live count] == 5);
+    assert([uploads count] == 6 && [live count] == 5);
+    assert([[uploads lastObject] isEqualToString:@"TubeRepair"]);
+    assert(TLDefaultPreferRepair(YES, @"3.0") && TLDefaultPreferRepair(YES, @"3.1.3"));
+    assert(TLDefaultPreferRepair(YES, @"4.2.1") && !TLDefaultPreferRepair(YES, @"4.2.2"));
+    assert(!TLDefaultPreferRepair(YES, @"4.3") && !TLDefaultPreferRepair(YES, @"10.3.4"));
+    assert(!TLDefaultPreferRepair(NO, @"3.2.2") && !TLDefaultPreferRepair(NO, @"4.2.1"));
+    NSArray *orderedClients = [NSArray arrayWithObjects:@"IOS", @"TubeRepair", @"ANDROID", nil];
+    assert([[TLPlaybackOrder(orderedClients, NO, YES, NO) objectAtIndex:1] isEqualToString:@"TubeRepair"]);
+    assert([[TLPlaybackOrder(orderedClients, NO, YES, YES) objectAtIndex:0] isEqualToString:@"TubeRepair"]);
+    assert([[TLPlaybackOrder(orderedClients, NO, YES, YES) objectAtIndex:1] isEqualToString:@"IOS"]);
+    assert(![TLPlaybackOrder(orderedClients, NO, NO, YES) containsObject:@"TubeRepair"]);
+    assert(![TLPlaybackOrder(orderedClients, YES, YES, YES) containsObject:@"TubeRepair"]);
+    assert([[TLClientOrder([NSArray arrayWithObject:@"IOS"], NO) lastObject] isEqualToString:@"TubeRepair"]);
+    TLVideoRoute route = {0};
+    assert(!TLCanUseRepair(route) && TLVideoType(nil) == TLVideoUnknown);
+    route.kind = TLUpdateVideoType(route.kind, parse(@"{}"));
+    assert(!TLCanUseRepair(route));
+    route.kind = TLUpdateVideoType(route.kind, parse(@"{\"videoDetails\":{\"lengthSeconds\":\"215\",\"isLiveContent\":false}}"));
+    assert(TLCanUseRepair(route));
+    route.repairTried = YES;
+    assert(!TLCanUseRepair(route));
+    assert(!TLRetryOnDevice(route, TLPlaybackError, NO));
+    route.repairFirst = YES;
+    assert(TLRetryOnDevice(route, TLPlaybackError, NO));
+    assert(TLRetryOnDevice(route, TLNetworkError, NO));
+    assert(!TLRetryOnDevice(route, TLPlaybackError, YES));
+    assert(!TLRetryOnDevice(route, TLPreloadExit, NO));
+    assert(!TLRetryOnDevice(route, TLDismissed, NO));
+    route.repairTried = NO;
+    route.kind = TLUpdateVideoType(route.kind, parse(@"{\"videoDetails\":{\"isLiveContent\":true,\"lengthSeconds\":\"215\"}}"));
+    assert(route.kind == TLVideoLive && !TLCanUseRepair(route));
+    assert(TLUpdateVideoType(route.kind, parse(@"{\"videoDetails\":{\"isLiveContent\":false}}")) == TLVideoLive);
     assert([[uploads objectAtIndex:0] isEqualToString:@"VISIONOS"]);
     assert([[live objectAtIndex:0] isEqualToString:@"ANDROID"]);
     NSArray *saved = [NSArray arrayWithObjects:@"IOS", @"IOS", @"unknown", @"VISIONOS", nil];
@@ -441,6 +472,27 @@ static void checkAdvanced(void) {
     assert(TLApplyVideoInfo(stream, &info, TLBadProfile) == 1 && stream.suspect);
     info.profile = 100;
     assert(TLApplyVideoInfo(stream, &info, TLBadProfile) == TLBadProfile);
+    TLStream *filtered = [[[TLStream alloc] init] autorelease];
+    filtered.client = @"TubeRepair";
+    filtered.strictProfile = filtered.baselineOnly = YES;
+    filtered.codecs = @"avc1.42e01e,mp4a.40.2";
+    assert(TLApplyVideoInfo(filtered, &info, TLBadProfile) == TLFilteredProfile);
+    info.profile = 77;
+    assert(TLApplyVideoInfo(filtered, &info, TLBadProfile) == TLFilteredProfile);
+    assert([TLProfileName(filtered.profile) isEqualToString:@"Main"]);
+    info.profile = 66;
+    filtered.codecs = @"avc1.4d401e,mp4a.40.2";
+    assert(TLApplyVideoInfo(filtered, &info, 1) == 1);
+    TLVideoInfo missing = {0};
+    filtered.variant = @"#EXT-X-STREAM-INF";
+    filtered.codecs = nil;
+    assert(TLApplyVideoInfo(filtered, &missing, TLNoParameters) == TLUnverifiedProfile);
+    filtered.codecs = @"avc1.4D401E,mp4a.40.2";
+    assert(TLApplyVideoInfo(filtered, &missing, TLNoParameters) == TLFilteredProfile);
+    filtered.codecs = @"avc1.42E01E,mp4a.40.2";
+    assert(TLApplyVideoInfo(filtered, &missing, TLNoParameters) == 1);
+    filtered.baselineOnly = NO;
+    assert(TLApplyVideoInfo(filtered, &info, 1) == 1);
     assert([TLRepairTemplate(pattern) isEqualToString:@"https://example.org/%id%?quality=%height%"]);
     assert([[TLTubeRepairURL(@"https://example.org/%id%?q=%height%&x=%20", video, 360) absoluteString]
             isEqualToString:@"https://example.org/abcdefghijk?q=360&x=%20"]);
@@ -522,6 +574,9 @@ static void checkHD(void) {
         "#EXT-X-STREAM-INF:RESOLUTION=854x480,CODECS=\"avc1.4d401f,mp4a.40.2\"\n480.m3u8\n"
         "#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\",FRAME-RATE=60\nfast.m3u8\n";
     assert([TLVariants(master, base, NO) count] == 1);
+    NSString *highSD = @"#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360,CODECS=\"avc1.64001e,mp4a.40.2\"\nmain.m3u8\n";
+    assert([TLVariants(highSD, base, YES) count] == 0);
+    assert([TLVariantsForProbe(highSD, base, YES, TLStandard, YES) count] == 1);
     NSArray *main = TLVariantsForTier(master, base, YES, TLMainHD);
     assert([main count] == 2 && [(TLStream *)[main objectAtIndex:0] height] == 480);
     NSArray *high = TLVariantsForTier(master, base, YES, TLHighHD);
@@ -585,6 +640,7 @@ int main(void) {
     assert([[[results objectAtIndex:0] objectForKey:@"duration"] isEqualToString:@"Live"]);
     assert([[[results objectAtIndex:1] objectForKey:@"duration"] isEqualToString:@"Live"]);
     assert([[[results objectAtIndex:2] objectForKey:@"duration"] isEqualToString:@"10:04"]);
+    assert(TLVideoType([results objectAtIndex:2]) == TLVideoLive);
     assert([[[results objectAtIndex:3] objectForKey:@"duration"] isEqualToString:@"Live"]);
     assert([[TLThumbnailURL(@"abcdefghijk") absoluteString] isEqualToString:@"https://i.ytimg.com/vi/abcdefghijk/default.jpg"]);
     NSString *route = @"/abcd1234/";
@@ -663,7 +719,9 @@ int main(void) {
     json = parse(@"{\"streamingData\":{\"formats\":["
                  "{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.4d401e,mp4a.40.2\",\"url\":\"https://example.org/main\"},"
                  "{\"itag\":18,\"mimeType\":\"video/mp4; codecs=avc1.42E01E,mp4a.40.2\",\"url\":\"https://example.org/base\"}]}}");
-    NSArray *preferred = TLProgressiveForDevice(json, NULL, YES);
+    NSMutableDictionary *codecs = [NSMutableDictionary dictionary];
+    NSArray *preferred = TLProgressiveWithCodecs(json, NULL, YES, codecs);
+    assert([[codecs objectForKey:[preferred lastObject]] hasPrefix:@"avc1.4d"]);
     assert([preferred count] == 2 && [[[preferred objectAtIndex:0] path] isEqualToString:@"/base"]);
     assert([[[preferred objectAtIndex:1] path] isEqualToString:@"/main"]);
     assert([[TLProgressive(json) path] isEqualToString:@"/main"]);

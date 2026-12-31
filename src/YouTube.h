@@ -22,23 +22,28 @@ typedef enum {
     NSArray *candidates;
     NSString *continuation;
     NSSet *excludedIDs;
-    int playbackFailure, quality;
+    int playbackFailure, quality, repairProfile;
     TLPlayerAccess playerAccess;
     TLVideoTier tier;
-    BOOL liveHint;
+    TLVideoRoute route;
+    NSDictionary *videoSettings;
+    BOOL baselineOnly, profileRejected;
     NSString *repairTemplate, *repairReport;
 }
 @property(nonatomic,readonly) TLAction action;
 @property(nonatomic,readonly) NSString *input;
 @property(nonatomic,readonly) int playbackFailure;
 @property(nonatomic,readonly) TLPlayerAccess playerAccess;
+@property(nonatomic,readonly) TLVideoRoute route;
+@property(nonatomic,readonly) BOOL profileRejected;
 @property(nonatomic,copy) NSString *repairReport;
 + (TLJob *)audio:(NSString *)value live:(BOOL)live fallback:(TLStream *)fallback hlsOnly:(BOOL)hlsOnly delegate:(id<TLJobDelegate>)target;
++ (TLJob *)repair:(NSString *)input route:(TLVideoRoute)route delegate:(id<TLJobDelegate>)target;
 + (TLJob *)testRepair:(NSString *)pattern video:(NSString *)key delegate:(id<TLJobDelegate>)target;
 + (TLJob *)verify:(NSArray *)items delegate:(id<TLJobDelegate>)target;
 + (TLJob *)start:(TLAction)action input:(NSString *)input delegate:(id<TLJobDelegate>)delegate;
 + (TLJob *)home:(TLHomeMix *)mix delegate:(id<TLJobDelegate>)delegate;
-+ (TLJob *)play:(NSString *)input live:(BOOL)live retry:(BOOL)retry
++ (TLJob *)play:(NSString *)input route:(TLVideoRoute)route retry:(BOOL)retry
        candidates:(NSArray *)variants delegate:(id<TLJobDelegate>)delegate;
 + (TLJob *)nextPage:(TLAction)action input:(NSString *)input continuation:(NSString *)token
           excluding:(NSSet *)excluded delegate:(id<TLJobDelegate>)delegate;
